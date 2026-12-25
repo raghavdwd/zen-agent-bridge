@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Zen Agent Bridge",
+  "version": "0.1.0",
+  "description": "Share tabs with a local MCP client and approve actions in Zen.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "webRequest"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "incognito": "not_allowed",
+  "background": { "scripts": ["background.js", "network.js"] },
+  "action": {
+    "default_title": "Zen Agent Bridge",
+    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "icons": { "64": "icon.png" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "zen-agent-bridge@local.invalid",
+      "strict_min_version": "128.0"
+    }
+  }
+}

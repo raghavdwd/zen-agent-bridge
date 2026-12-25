@@ -1,0 +1,3 @@
+#!/bin/sh
+# Zen Agent Bridge launcher
+exec '/home/async/.local/share/mise/installs/node/26.13.1/bin/node' '/home/async/code/zen-agent-bridge/bridge/native-host.mjs' "$@"

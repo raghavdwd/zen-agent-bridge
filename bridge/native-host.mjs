@@ -1,0 +1,96 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { chmod, unlink } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { ADDON_ID, socketDirectory } from './settings.mjs';
+import { readFrames, writeFrame } from './protocol.mjs';
+
+if (process.argv[3] !== ADDON_ID) process.exit(1);
+
+const directory = await socketDirectory();
+const path = join(directory, `bridge-${process.pid}-${randomBytes(4).toString('hex')}.sock`);
+if (Buffer.byteLength(path) > 107) throw new Error('The Zen bridge socket path is too long.');
+
+let peer;
+let closing = false;
+
+function sendToBrowser(message) {
+  if (!closing) writeFrame(process.stdout, message, true);
+}
+
+const server = createServer(socket => {
+  socket.on('error', () => socket.destroy());
+  if (peer || closing) {
+    socket.end(`${JSON.stringify({ kind: 'hello', accepted: false })}\n`);
+    return;
+  }
+
+  const clientId = randomUUID();
+  peer = { socket, clientId };
+  const idle = setTimeout(() => socket.destroy(), 5_000);
+  writeFrame(socket, { kind: 'hello', accepted: true });
+
+  readFrames(socket, {
+    onMessage(message) {
+      if (!message || typeof message.id !== 'string' || message.id.length > 64) {
+        socket.destroy();
+        return;
+      }
+      clearTimeout(idle);
+      if (message.kind === 'cancel') {
+        sendToBrowser({ kind: 'cancel', clientId, id: message.id });
+      } else if (message.kind === 'request' && typeof message.op === 'string') {
+        const { id, op, args } = message;
+        sendToBrowser({ kind: 'request', clientId, id, op, args });
+      } else {
+        socket.destroy();
+      }
+    },
+    onInvalid: () => socket.destroy(),
+  });
+
+  socket.on('close', () => {
+    clearTimeout(idle);
+    if (peer?.socket !== socket) return;
+    peer = undefined;
+    sendToBrowser({ kind: 'closed', clientId });
+  });
+});
+
+async function stop() {
+  if (closing) return;
+  closing = true;
+  peer?.socket.destroy();
+  server.close();
+  await unlink(path).catch(() => {});
+  process.exit(0);
+}
+
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+process.stdin.on('end', stop);
+process.stdin.on('error', stop);
+process.stdout.on('error', stop);
+
+readFrames(process.stdin, {
+  native: true,
+  onMessage(message) {
+    if (message?.kind === 'stop') {
+      void stop();
+    } else if (peer && message?.kind === 'response' && message.clientId === peer.clientId) {
+      writeFrame(peer.socket, { kind: 'response', id: message.id, result: message.result, error: message.error });
+    }
+  },
+  onInvalid: stop,
+});
+
+process.umask(0o177);
+server.on('error', () => void stop());
+server.listen(path, async () => {
+  try {
+    await chmod(path, 0o600);
+    sendToBrowser({ kind: 'ready' });
+  } catch {
+    await stop();
+  }
+});

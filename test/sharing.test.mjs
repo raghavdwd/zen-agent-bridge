@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+
+const background = (await Promise.all(['background.js', 'network.js'].map(file =>
+  readFile(new URL(`../extension/${file}`, import.meta.url), 'utf8')))).join('\n');
+const popup = 'moz-extension://test/popup.html';
+
+function event() {
+  const listeners = [];
+  return {
+    addListener(listener) { listeners.push(listener); },
+    emit(...args) { return listeners.map(listener => listener(...args)); },
+  };
+}
+
+function makePort() {
+  const onDisconnect = event();
+  let connected = true;
+  return {
+    onDisconnect,
+    onMessage: event(),
+    disconnect() {
+      if (!connected) return;
+      connected = false;
+      onDisconnect.emit();
+    },
+  };
+}
+
+async function share(t) {
+  const host = makePort();
+  const responses = [];
+  const pending = new Map();
+  const pagePorts = new Map();
+  const pageEvents = [];
+  host.postMessage = message => {
+    responses.push(message);
+    pending.get(message.id)?.(message);
+  };
+  const tabs = new Map([
+    [1, { id: 1, windowId: 10, url: 'https://app.test/', status: 'complete' }],
+    [2, { id: 2, windowId: 10, url: 'https://unrelated.test/', status: 'complete' }],
+  ]);
+  const browser = {
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    permissions: { contains: async () => true },
+    runtime: { getURL: () => popup, connectNative: () => host, onMessage: event() },
+    scripting: { executeScript: async () => {} },
+    windows: { update: async () => {} },
+    tabs: {
+      onUpdated: event(),
+      onRemoved: event(),
+      get: async id => tabs.get(id),
+      create: async ({ url, active, windowId }) => {
+        const tab = { id: 3, url, active, windowId, status: 'complete' };
+        tabs.set(tab.id, tab);
+        return tab;
+      },
+      update: async (id, changes) => Object.assign(tabs.get(id), changes),
+      reload: async id => {
+        tabs.get(id).status = 'loading';
+        browser.tabs.onUpdated.emit(id, { status: 'loading' });
+      },
+      remove: async id => {
+        tabs.delete(id);
+        browser.tabs.onRemoved.emit(id);
+      },
+      connect(id) {
+        const port = makePort();
+        pagePorts.set(id, port);
+        port.handlers = {};
+        port.postMessage = message => {
+          pageEvents.push({ tabId: id, op: message.op, type: message.args?.type, activity: message.args?.op, args: message.args });
+          const custom = port.handlers[message.op];
+          if (custom) return custom(message);
+          const { type, deltaY } = message.args ?? {};
+          const results = {
+            snapshot: message.args?.include === 'text' ? { tabId: id, text: 'Visible page' } : { tabId: id },
+            prepare: { label: 'Save' },
+            execute: {
+              pointer_click: { status: 'clicked', method: 'pointer', trusted: false },
+              scroll: { status: 'scrolling', deltaY },
+              select_text: { status: 'selected' },
+            }[type] ?? { status: 'clicked' },
+          };
+          port.onMessage.emit({ id: message.id, result: results[message.op] ?? true });
+        };
+        return port;
+      },
+    },
+    webRequest: {
+      onBeforeRequest: event(),
+      onBeforeRedirect: event(),
+      onCompleted: event(),
+      onErrorOccurred: event(),
+    },
+  };
+  runInNewContext(background, { browser, crypto, URL, setTimeout, clearTimeout });
+  const popupMessage = (op, args = {}) => browser.runtime.onMessage.emit({ op, ...args }, { url: popup })[0];
+  t.after(() => popupMessage('stop'));
+  await popupMessage('share', { tabId: 1 });
+  host.onMessage.emit({ kind: 'ready' });
+  let requestCount = 0;
+  async function request(op, args = {}, clientId = 'approved-client') {
+    const id = String(++requestCount);
+    host.onMessage.emit({ kind: 'request', id, clientId, op, args });
+    await new Promise(resolve => setImmediate(resolve));
+    if ((await popupMessage('status')).approval?.id === id) return;
+    if (response(id)) return response(id);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`No response to ${op}`));
+      }, 3_000);
+      pending.set(id, message => {
+        clearTimeout(timer);
+        pending.delete(id);
+        resolve(message);
+      });
+    });
+  }
+  function response(id) {
+    return responses.find(message => message.id === id);
+  }
+  async function decide(decision) {
+    const { approval } = await popupMessage('status');
+    assert.ok(approval);
+    await popupMessage('decide', { id: approval.id, clientId: approval.clientId, decision });
+    return response(approval.id);
+  }
+  return { browser, request, decide, popupMessage, tabs, pagePorts, pageEvents };
+}
+
+test('all-tool approval is scoped to one session and its tabs', async t => {
+  const { request, decide, popupMessage, tabs, browser } = await share(t);
+  assert.match((await request('snapshot')).error, /Approve/);
+  assert.equal(await request('connect'), undefined);
+  assert.equal((await decide('session')).result.permission, 'session');
+  assert.match((await request('snapshot', {}, 'another-client')).error, /Approve/);
+  assert.match((await request('snapshot', { tabId: 2 })).error, /tab ID/);
+  assert.match((await request('tab_create', { url: 'file:///tmp/private' })).error, /HTTP/);
+
+  const created = await request('tab_create', { url: 'https://app.test/work' });
+  const { tabId } = created.result;
+  assert.equal(tabs.get(tabId).active, false);
+  assert.deepEqual(Array.from((await request('tab_list')).result, tab => tab.tabId), [1, tabId]);
+  assert.equal((await request('snapshot', { tabId })).result.tabId, tabId);
+  assert.equal((await request('click', { tabId, target: 'control' })).result.status, 'clicked');
+  assert.equal((await request('pointer_click', { tabId, target: 'control' })).result.method, 'pointer');
+  assert.equal((await request('tab_focus', { tabId })).result.status, 'focused');
+  assert.equal(tabs.get(tabId).active, true);
+  assert.equal((await request('tab_reload', { tabId })).result.status, 'reloading');
+  const snapshot = request('snapshot', { tabId });
+  await new Promise(resolve => setImmediate(resolve));
+  tabs.get(tabId).status = 'complete';
+  browser.tabs.onUpdated.emit(tabId, { status: 'complete' }, tabs.get(tabId));
+  assert.equal((await snapshot).result.tabId, tabId);
+  assert.equal((await popupMessage('status')).approval, undefined);
+  assert.match((await request('tab_close', { tabId: 1 })).error, /agent-created/);
+  tabs.get(tabId).url = 'https://other.test/';
+  assert.match((await request('snapshot', { tabId })).error, /outside/);
+  tabs.get(1).url = 'https://other.test/';
+  browser.tabs.onUpdated.emit(1, { url: tabs.get(1).url });
+  assert.equal((await popupMessage('status')).state, 'off');
+  assert.ok(tabs.has(tabId));
+});
+
+test('same-origin navigation restores the cursor and preserves approval and capture', async t => {
+  const { request, decide, browser, popupMessage, tabs, pagePorts, pageEvents } = await share(t);
+  await request('connect');
+  await decide('session');
+  assert.equal(pageEvents.at(-1).activity, 'connect');
+  assert.equal((await request('network_start')).result.capturing, true);
+  assert.equal(pageEvents.at(-1).activity, 'network_start');
+  const navigation = {
+    tabId: 1, frameId: 0, type: 'main_frame', requestId: 'navigation',
+    url: 'https://app.test/getting-started', method: 'GET', timeStamp: 100,
+  };
+  browser.webRequest.onBeforeRequest.emit(navigation);
+  const oldPage = pagePorts.get(1);
+  oldPage.disconnect();
+  browser.tabs.onUpdated.emit(1, { status: 'loading' });
+  tabs.get(1).url = navigation.url;
+  browser.tabs.onUpdated.emit(1, { url: navigation.url });
+  browser.tabs.onUpdated.emit(1, { status: 'complete' }, tabs.get(1));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(pagePorts.get(1), oldPage);
+  assert.equal(pageEvents.at(-1).activity, 'network_start');
+  browser.webRequest.onCompleted.emit({ ...navigation, statusCode: 200, timeStamp: 127 });
+  assert.equal((await popupMessage('status')).permission, 'session');
+  assert.equal((await request('snapshot')).result.tabId, 1);
+  assert.notEqual(pagePorts.get(1), oldPage);
+  const capture = (await request('network_read')).result;
+  assert.equal(capture.capturing, true);
+  assert.equal(capture.requests[0].status, 200);
+  assert.equal((await request('tab_reload', { tabId: 1 })).result.status, 'reloading');
+  assert.equal((await popupMessage('status')).state, 'connected');
+});
+
+test('scroll is bounded and only moves the page after approval', async t => {
+  const { request, decide, popupMessage, pageEvents } = await share(t);
+  await request('connect');
+  await decide('approve');
+  assert.match((await request('scroll', { deltaY: 2_001 })).error, /2,000/);
+  await request('scroll', { deltaY: 480 });
+  assert.equal((await popupMessage('status')).approval.label, 'Scroll down 480 pixels');
+  assert.equal(pageEvents.at(-1).activity, 'scroll');
+  assert.equal(pageEvents.some(event => event.type === 'scroll'), false);
+  assert.deepEqual((await decide('approve')).result, { status: 'scrolling', deltaY: 480 });
+  assert.deepEqual(pageEvents.filter(event => event.type === 'scroll').map(event => event.op), ['preview', 'execute']);
+});
+
+test('selecting existing text follows the normal approval flow', async t => {
+  const { request, decide, popupMessage, pageEvents } = await share(t);
+  await request('connect');
+  await decide('approve');
+  await request('select_text', { target: 'editor', text: 'Headline' });
+  assert.equal((await popupMessage('status')).approval.text, 'Headline');
+  assert.equal(pageEvents.some(event => event.op === 'execute' && event.type === 'select_text'), false);
+  assert.equal((await decide('approve')).result.status, 'selected');
+  assert.equal(pageEvents.findLast(event => event.op === 'execute').args.text, 'Headline');
+});
+
+test('tab listing can finish while a compact snapshot is in flight', async t => {
+  const { request, decide, pagePorts } = await share(t);
+  await request('connect');
+  await decide('session');
+  const port = pagePorts.get(1);
+  let sendSnapshot;
+  port.handlers.snapshot = message => {
+    assert.equal(message.args.include, 'text');
+    assert.equal(message.args.maxChars, 80);
+    sendSnapshot = () => port.onMessage.emit({ id: message.id, result: { text: 'Visible page' } });
+  };
+  const snapshot = request('snapshot', { include: 'text', maxChars: 80 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof sendSnapshot, 'function');
+  assert.equal((await request('tab_list')).result.length, 1);
+  sendSnapshot();
+  assert.equal((await snapshot).result.text, 'Visible page');
+  assert.equal((await snapshot).result.controls, undefined);
+});
+
+test('a click losing its reply to navigation reports the observation without confirming the click', async t => {
+  const { request, decide, tabs, browser, pagePorts } = await share(t);
+  await request('connect');
+  await decide('session');
+  const oldPage = pagePorts.get(1);
+  let disconnected = false;
+  oldPage.onDisconnect.addListener(() => { disconnected = true; });
+  oldPage.handlers.execute = () => {
+    const tab = tabs.get(1);
+    tab.status = 'loading';
+    browser.tabs.onUpdated.emit(1, { status: 'loading' }, tab);
+    assert.equal(disconnected, false);
+    oldPage.disconnect();
+    tab.url = 'https://app.test/next';
+    tab.status = 'complete';
+    browser.tabs.onUpdated.emit(1, { url: tab.url, status: 'complete' }, tab);
+  };
+  const reply = await request('click', { target: 'control' });
+  assert.equal(reply.error, undefined);
+  assert.equal(reply.result.status, 'navigated');
+  assert.equal(reply.result.clickConfirmed, false);
+  assert.equal((await request('wait', { urlContains: '/next' })).result.url, 'https://app.test/next');
+});
+
+test('wait checks expected text and network capture waits for the new tab URL', async t => {
+  const { request, decide, tabs, browser, pagePorts } = await share(t);
+  await request('connect');
+  await decide('session');
+  const original = pagePorts.get(1);
+  let ready = false;
+  original.handlers.ready = message => {
+    assert.equal(message.args.textContains, 'Expected page');
+    original.onMessage.emit({ id: message.id, result: ready });
+  };
+  const wait = request('wait', { textContains: 'Expected page', timeoutMs: 1_000 });
+  await new Promise(resolve => setImmediate(resolve));
+  ready = true;
+  assert.equal((await wait).result.status, 'ready');
+  ready = false;
+  assert.match((await request('wait', { textContains: 'Expected page', timeoutMs: 250 })).error, /Timed out/);
+
+  const create = browser.tabs.create;
+  browser.tabs.create = async options => {
+    const tab = await create(options);
+    tab.url = undefined;
+    tab.status = 'loading';
+    return tab;
+  };
+  const { tabId } = (await request('tab_create', { url: 'https://app.test/new' })).result;
+  const capturing = request('network_start', { tabId });
+  await new Promise(resolve => setImmediate(resolve));
+  tabs.get(tabId).url = 'https://app.test/new';
+  assert.equal((await capturing).result.capturing, true);
+});
+
+test('review mode denies unauthorized actions and keeps network captures tab-scoped', async t => {
+  const { request, decide, browser, popupMessage } = await share(t);
+  await request('connect');
+  assert.equal((await decide('approve')).result.permission, 'per_action');
+  assert.equal(await request('pointer_click', { target: 'control' }), undefined);
+  assert.equal((await popupMessage('status')).approval.op, 'pointer_click');
+  assert.match((await decide('deny')).error, /denied/);
+  await request('tab_create', { url: 'https://app.test/work' });
+  assert.match((await decide('deny')).error, /denied/);
+  assert.equal((await request('tab_list')).result.length, 1);
+  await request('tab_create', { url: 'https://app.test/work' });
+  const { tabId } = (await decide('approve')).result;
+  assert.equal(await request('network_start', { tabId }), undefined);
+  assert.equal((await decide('approve')).result.capturing, true);
+  const http = {
+    tabId, frameId: 0, type: 'xmlhttprequest', url: 'https://api.test/orders?token=secret#fragment',
+    method: 'GET', documentUrl: 'https://app.test/work', timeStamp: 100,
+  };
+  browser.webRequest.onBeforeRequest.emit({ ...http, tabId: 2, requestId: 'other-tab' });
+  browser.webRequest.onBeforeRequest.emit({ ...http, frameId: 1, requestId: 'child-frame' });
+  browser.webRequest.onBeforeRequest.emit({ ...http, requestId: 'failure' });
+  browser.webRequest.onErrorOccurred.emit({ ...http, requestId: 'failure', timeStamp: 115, error: 'NS_ERROR_FAILURE' });
+  browser.webRequest.onBeforeRequest.emit({ ...http, requestId: 'http-error' });
+  browser.webRequest.onCompleted.emit({ ...http, requestId: 'http-error', timeStamp: 122, statusCode: 503 });
+  const capture = (await request('network_read', { tabId })).result;
+  assert.equal(capture.requests.length, 2);
+  assert.equal(capture.requests[0].state, 'failed');
+  assert.equal(capture.requests[1].status, 503);
+  assert.equal(capture.requests[1].durationMs, 22);
+  assert.equal(capture.requests[1].url, 'https://api.test/orders');
+
+  browser.webRequest.onBeforeRequest.emit({ ...http, requestId: 'pending' });
+  browser.webRequest.onBeforeRequest.emit({
+    ...http, requestId: 'cross-origin', type: 'main_frame', url: 'https://other.test/',
+  });
+  assert.equal((await request('network_read', { tabId })).result.capturing, false);
+  const stopped = (await request('network_stop', { tabId, limit: 1 })).result;
+  assert.equal(stopped.retained, 3);
+  assert.equal(stopped.requests.length, 1);
+  assert.equal(stopped.requests[0].state, 'incomplete');
+  assert.equal((await popupMessage('status')).approval, undefined);
+  assert.equal(await request('tab_close', { tabId }), undefined);
+  assert.equal((await decide('approve')).result.status, 'closed');
+  assert.deepEqual(Array.from((await request('tab_list')).result, tab => tab.tabId), [1]);
+  browser.tabs.onUpdated.emit(1, { status: 'loading' });
+  assert.equal((await popupMessage('status')).state, 'off');
+});
+
+test('the stdio MCP server advertises the new tools and requires connection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'zen-mcp-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const input = join(dir, 'input');
+  const output = join(dir, 'output');
+  const messages = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1.0.0' } } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list' },
+    { id: 3, method: 'tools/call', params: { name: 'zen_tab_create', arguments: { url: 'https://app.test/' } } },
+  ];
+  await writeFile(input, messages.map(message => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n').join(''));
+  const stdin = await open(input, 'r');
+  const stdout = await open(output, 'w');
+  try {
+    const script = fileURLToPath(new URL('../bridge/mcp.mjs', import.meta.url));
+    const child = spawnSync(process.execPath, [script], { stdio: [stdin.fd, stdout.fd, 'inherit'], timeout: 5_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0);
+  } finally {
+    await Promise.all([stdin.close(), stdout.close()]);
+  }
+  const responses = (await readFile(output, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const { tools } = responses.find(response => response.id === 2).result;
+  const names = new Set(tools.map(tool => tool.name));
+  ['zen_pointer_click', 'zen_select_text', 'zen_scroll', 'zen_wait', 'zen_tab_create', 'zen_tab_list', 'zen_tab_focus', 'zen_tab_reload', 'zen_tab_close',
+    'zen_network_start', 'zen_network_read', 'zen_network_stop'].forEach(name => {
+    assert.ok(names.has(name), `Missing ${name}`);
+  });
+  const { result } = responses.find(response => response.id === 3);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /zen_connect/);
+});
