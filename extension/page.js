@@ -142,6 +142,77 @@
     return element.assignedSlot ?? element.parentElement ?? element.getRootNode().host;
   }
 
+  function viewportFilter() {
+    const clipping = new WeakMap();
+    return element => {
+      const rect = element.getBoundingClientRect();
+      let left = Math.max(0, rect.left);
+      let right = Math.min(document.documentElement.clientWidth, rect.right);
+      let top = Math.max(0, rect.top);
+      let bottom = Math.min(document.documentElement.clientHeight, rect.bottom);
+      for (let parent = composedParent(element);
+        right > left && bottom > top && parent && parent !== document.documentElement;
+        parent = composedParent(parent)) {
+        if (parent === document.scrollingElement) continue;
+        let clip = clipping.get(parent);
+        if (clip === undefined) {
+          const { overflowX, overflowY } = getComputedStyle(parent);
+          const x = overflowX !== 'visible';
+          const y = overflowY !== 'visible';
+          clip = null;
+          if ((x || y) && parent.getClientRects().length) {
+            const box = parent.getBoundingClientRect();
+            clip = {
+              x, y, left: box.left + parent.clientLeft, top: box.top + parent.clientTop,
+              width: parent.clientWidth, height: parent.clientHeight,
+            };
+          }
+          clipping.set(parent, clip);
+        }
+        if (clip?.x) {
+          left = Math.max(left, clip.left);
+          right = Math.min(right, clip.left + clip.width);
+        }
+        if (clip?.y) {
+          top = Math.max(top, clip.top);
+          bottom = Math.min(bottom, clip.top + clip.height);
+        }
+      }
+      return right > left && bottom > top;
+    };
+  }
+
+  function scrollPosition(scroller) {
+    const scrollY = scroller.scrollTop;
+    const maxScrollY = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    return { scrollY, maxScrollY, atTop: scrollY <= 1, atBottom: scrollY >= maxScrollY - 1 };
+  }
+
+  function scrollPage(deltaY, element) {
+    const page = document.scrollingElement ?? document.documentElement;
+    let scroller = page;
+    for (let ancestor = element; ancestor && ancestor !== page; ancestor = composedParent(ancestor)) {
+      if (ancestor.scrollHeight > ancestor.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(ancestor).overflowY)) {
+        scroller = ancestor;
+        break;
+      }
+    }
+    const before = scrollPosition(scroller);
+    if (scroller === page) window.scrollBy({ top: deltaY, behavior: 'instant' });
+    else scroller.scrollBy({ top: deltaY, behavior: 'instant' });
+    const after = scrollPosition(scroller);
+    const movedBy = after.scrollY - before.scrollY;
+    const atBoundary = deltaY > 0 ? after.atBottom : after.atTop;
+    return {
+      status: movedBy ? 'scrolled' : atBoundary ? 'boundary' : 'unchanged',
+      container: scroller === page ? 'page' : 'element',
+      deltaY,
+      startY: before.scrollY,
+      movedBy,
+      ...after,
+    };
+  }
+
   function closestAcrossRoots(element, selector) {
     for (let node = element; node; node = composedParent(node)) {
       if (node.matches(selector)) return node;
@@ -234,7 +305,7 @@
     throw new Error('The control has no unobstructed click point in the viewport.');
   }
 
-  function plainText(root, limit, budget, visibleOnly = true) {
+  function plainText(root, limit, budget, visibleOnly = true, inViewport, contextOnly = false) {
     if (!root) return '';
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const parts = [];
@@ -242,10 +313,13 @@
     let visited = 0;
     for (let node = walker.nextNode(); node && length < limit && visited < budget; node = walker.nextNode()) {
       visited += 1;
-      const value = clean(node.textContent, limit - length);
       const parent = node.parentElement;
-      if (!value || !parent || closestAcrossRoots(parent, `${editableSelector}, script, style, template, noscript`) ||
+      if (!parent || (inViewport && !inViewport(parent)) ||
+          closestAcrossRoots(parent, `${editableSelector}, script, style, template, noscript`) ||
+          (contextOnly && closestAcrossRoots(parent, `${controlsSelector}, [role="status"], [role="alert"]`)) ||
           (visibleOnly && !visible(parent))) continue;
+      const value = clean(node.textContent, limit - length);
+      if (!value) continue;
       parts.push(value);
       length += value.length + 1;
     }
@@ -271,6 +345,12 @@
     const richText = element.isContentEditable && element.matches(richTextSelector);
     const type = !element.readOnly && (richText || element instanceof HTMLTextAreaElement || (isInput && textTypes.has(element.type)));
     const canSelect = type && (!isInput || selectionTypes.has(element.type));
+    const state = {};
+    for (const name of ['pressed', 'expanded', 'checked']) {
+      const value = element.getAttribute(`aria-${name}`);
+      if (value === 'true' || value === 'false' || value === 'mixed') state[name] = value === 'mixed' ? value : value === 'true';
+    }
+    if (isInput && ['checkbox', 'radio'].includes(element.type)) state.checked = element.checked;
     const submit = (element instanceof HTMLButtonElement && element.type === 'submit') ||
       (isInput && ['submit', 'image'].includes(element.type));
     const destination = element instanceof HTMLAnchorElement ? element.href :
@@ -282,10 +362,27 @@
       click,
       type,
       selectText: canSelect,
+      state,
       destination,
       kind: richText ? 'contenteditable' :
         isInput || element instanceof HTMLButtonElement ? `${element.localName}:${element.type}` : element.localName,
     };
+  }
+
+  function controlContext(element) {
+    const container = closestAcrossRoots(composedParent(element),
+      'article, [role="article"], [role="listitem"], li, form, [data-urn], [data-post-id]') ?? composedParent(element);
+    if (!container) return {};
+    return {
+      container,
+      key: JSON.stringify([container.id, container.getAttribute('data-urn'), container.getAttribute('data-post-id')]),
+      text: plainText(container, 320, 120, true, undefined, true),
+    };
+  }
+
+  function sameContext(element, expected) {
+    const { container, key, text } = controlContext(element);
+    return container === expected.container && key === expected.key && text === expected.text;
   }
 
   function editorSelection(element) {
@@ -373,6 +470,7 @@
     let expiresAt;
     let timer;
     let snapshot = new Map();
+    let lastClick;
     const activity = createActivity();
 
     function close() {
@@ -393,8 +491,14 @@
       const entry = snapshot.get(target);
       const details = entry && describe(entry.element);
       const capability = type === 'pointer_click' ? 'click' : type === 'select_text' ? 'selectText' : type;
-      if (!details || !details[capability] || JSON.stringify(entry.details) !== JSON.stringify(details)) {
+      if (!details || (type !== 'scroll' && !details[capability]) || JSON.stringify(entry.details) !== JSON.stringify(details)) {
         throw new Error('This control changed. Read a fresh snapshot before requesting another action.');
+      }
+      if (entry.viewport && !viewportFilter()(entry.element)) {
+        throw new Error('This control is outside the current viewport. Take a new viewport snapshot.');
+      }
+      if (!sameContext(entry.element, entry.context)) {
+        throw new Error('The content around this control changed. Read a fresh snapshot before requesting another action.');
       }
       return entry;
     }
@@ -410,14 +514,22 @@
         window.addEventListener('hashchange', checkUrl);
         window.addEventListener('popstate', checkUrl);
         timer = setInterval(checkUrl, 800);
-        return true;
+        return { documentId: performance.timeOrigin };
       }
       if (location.href !== url || Date.now() >= expiresAt) throw new Error('This page is no longer shared.');
 
       if (op === 'verify') return true;
+      if (op === 'scroll_ready') return Boolean(document.body && document.readyState !== 'loading');
       if (op === 'ready') {
         return document.readyState === 'complete' &&
-          (!args.textContains || plainText(document.body, 14_000, 8_000).toLowerCase().includes(args.textContains.toLowerCase()));
+          (!args.textContains || plainText(document.body, 14_000, args.viewport ? 80_000 : 8_000, true,
+            args.viewport ? viewportFilter() : undefined)
+            .toLowerCase().includes(args.textContains.toLowerCase()));
+      }
+      if (op === 'click_state') {
+        if (!lastClick || lastClick.target !== args.target || !lastClick.element.isConnected ||
+            !sameContext(lastClick.element, lastClick.context)) return null;
+        return describe(lastClick.element)?.state.pressed ?? null;
       }
       if (op === 'activity') {
         activity.show(args.op);
@@ -425,46 +537,65 @@
       }
       if (op === 'snapshot') {
         activity.move('snapshot');
-        const result = { title: clean(document.title, 300), url };
+        const viewport = args?.scope !== 'page';
+        const inViewport = viewport ? viewportFilter() : undefined;
+        const result = {
+          title: clean(document.title, 300),
+          url,
+          scope: viewport ? 'viewport' : 'page',
+          viewport: {
+            scrollX: window.scrollX,
+            ...scrollPosition(document.scrollingElement ?? document.documentElement),
+            width: document.documentElement.clientWidth,
+            height: document.documentElement.clientHeight,
+          },
+        };
         if (args?.include !== 'controls') {
-          result.text = plainText(document.body, args?.maxChars ?? 14_000, 8_000).slice(0, args?.maxChars ?? 14_000);
+          result.text = plainText(document.body, args?.maxChars ?? 14_000, viewport ? 80_000 : 8_000, true, inViewport)
+            .slice(0, args?.maxChars ?? 14_000);
         }
         if (args?.include === 'text') return result;
         snapshot = new Map();
         const fields = [];
         const others = [];
+        const notices = [];
         let visited = 0;
         let examined = 0;
         let truncated = false;
         for (const element of pageElements()) {
-          if (++visited > 20_000 || examined >= 2_500) {
+          if (++visited > (viewport ? 80_000 : 20_000) || examined >= 2_500) {
             truncated = true;
             break;
           }
           if (!element.matches(controlsSelector)) continue;
+          if (inViewport && !inViewport(element)) continue;
           examined += 1;
           const details = describe(element);
           if (!details || (!details.click && !details.type) || details.destination?.length > 2_048) continue;
-          const group = details.type ? fields : others;
+          const group = details.type ? fields : closestAcrossRoots(element, '[role="status"], [role="alert"]') ? notices : others;
           if (group.length < 100) group.push({ element, details });
           else truncated = true;
         }
         const prefix = [...crypto.getRandomValues(new Uint8Array(6))].map(byte => byte.toString(16).padStart(2, '0')).join('');
-        const controls = [...fields, ...others.slice(0, 100 - fields.length)].map((entry, index) => {
+        const candidates = [...fields, ...others, ...notices];
+        const controls = candidates.slice(0, 100).map((entry, index) => {
           const id = `${prefix}-${index + 1}`;
-          const { label, kind, click, type, selectText } = entry.details;
-          snapshot.set(id, entry);
-          return { id, label, kind, click, type, selectText };
+          const { label, kind, click, type, selectText, state } = entry.details;
+          snapshot.set(id, { ...entry, viewport, context: controlContext(entry.element) });
+          return { id, label, kind, click, type, selectText, ...(Object.keys(state).length && { state }) };
         });
         return {
           ...result,
           controls,
-          controlsTruncated: truncated || fields.length + others.length > 100,
+          controlsTruncated: truncated || candidates.length > 100,
         };
       }
       if (op === 'prepare') return lookup(args).details;
       if (op === 'preview') {
-        if (args.type === 'scroll') activity.move('scroll');
+        if (args.type === 'scroll') {
+          const element = args.target ? lookup(args).element : undefined;
+          activity.move('scroll', element && center(element));
+        }
         else {
           const { element } = lookup(args);
           if (!center(element)) element.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
@@ -474,31 +605,35 @@
       }
       if (op === 'execute') {
         if (args.type === 'scroll') {
-          const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
-          window.scrollBy({ top: args.deltaY, behavior });
-          activity.move('scroll');
-          return { status: 'scrolling', deltaY: args.deltaY };
+          const entry = args.target ? lookup(args) : undefined;
+          if (entry && JSON.stringify(args.control) !== JSON.stringify(entry.details)) {
+            throw new Error('This control no longer matches the approval.');
+          }
+          return scrollPage(args.deltaY, entry?.element);
         }
-        const { element, details } = lookup(args);
+        const { element, details, context } = lookup(args);
         if (JSON.stringify(args.control) !== JSON.stringify(details)) throw new Error('This control no longer matches the approval.');
         if (args.type === 'select_text') {
           activity.move('select_text', center(element));
           return selectText(element, args.text, details.kind);
         }
-        snapshot.clear();
+        snapshot.delete(args.target);
         if (args.type === 'type') {
           activity.move('type', center(element));
           return setText(element, args.text, details.kind);
         }
         if (args.type === 'pointer_click') {
-          return pointerClick(element, () => {
+          const result = pointerClick(element, () => {
             if (location.href !== url || Date.now() >= expiresAt || JSON.stringify(describe(element)) !== JSON.stringify(details)) {
               throw new Error('The control changed during the click. Read a fresh snapshot.');
             }
           }, activity.move);
+          lastClick = { target: args.target, element, context };
+          return result;
         }
         activity.move('click', center(element));
         element.click();
+        lastClick = { target: args.target, element, context };
         return { status: 'clicked' };
       }
       throw new Error('Unknown page operation.');

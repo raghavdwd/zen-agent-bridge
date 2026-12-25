@@ -29,13 +29,13 @@ For a first try, ask your agent to use `zen_connect` to connect to the tab and `
 | Tool | What it does |
 | --- | --- |
 | `zen_connect` | Requests your approval to connect to the tab you selected. |
-| `zen_snapshot` | Waits briefly for the page to settle and reads its title, URL, text, controls, or both. |
+| `zen_snapshot` | Waits briefly for the page to settle and reads its title, URL, viewport text, controls, or both. |
 | `zen_wait` | Waits for a shared tab to finish loading, optionally checking for a URL substring or expected visible text. |
 | `zen_click` | Clicks a control from the latest snapshot. |
 | `zen_pointer_click` | Hit-tests a control from the latest snapshot and sends synthetic pointer and mouse events at its visible coordinates. |
 | `zen_type` | Replaces the contents of a text input, textarea, or contenteditable editor with plain text. |
 | `zen_select_text` | Selects existing text in a control marked `selectText`. Omit `text` to select the whole editor. |
-| `zen_scroll` | Scrolls the page up or down by a signed number of CSS pixels. |
+| `zen_scroll` | Scrolls by a signed number of CSS pixels and reports actual movement, position, and boundaries. Pass a control's `target` to scroll its nearest scrollable container. |
 | `zen_tab_list` | Lists the original tab and tabs created during the current session. |
 | `zen_tab_create` | Opens an HTTP or HTTPS URL and returns the new tab ID. Tabs open in the background by default. |
 | `zen_tab_focus` | Brings a shared tab to the foreground. |
@@ -46,15 +46,19 @@ For a first try, ask your agent to use `zen_connect` to connect to the tab and `
 | `zen_network_stop` | Stops capture and returns recent requests. |
 | `zen_disconnect` | Ends the sharing session. |
 
-Pass `tabId` to target an agent-created tab. Page and network tools default to the original tab. Snapshots discover controls inside page components, including nested shadow roots. They prioritize typeable controls within the 100-control limit and set `controlsTruncated` when the scan or list reaches its limit. Take a new snapshot after each click or text entry. The add-on uses the page’s ordinary click and input events. Some controls require a physical click or keystroke and may need you to act directly in Zen.
+Pass `tabId` to target an agent-created tab. Page and network tools default to the original tab. Snapshots discover controls inside page components, including nested shadow roots. They read the current viewport by default and include viewport scroll offset and size. Scroll and take another snapshot to see more, or use `scope: "page"` for a bounded scan that includes off-screen content. Controls include `state` (`pressed`, `expanded`, `checked`) when present. Within the 100-control limit, typeable fields come first, other controls next, and alerts and status messages (`[role="status"]`, `[role="alert"]`) last. The result sets `controlsTruncated` when the scan (80,000 visited nodes for viewport, 20,000 for page, or 2,500 examined controls) or list reaches its limit. Clicks and text entry consume the ID they use. Other IDs from the same snapshot stay usable while their controls remain unchanged. Some controls require a physical click or keystroke and may need you to act directly in Zen.
 
-Use `zen_snapshot({ include: "text", maxChars: 4000 })` to read a page without returning or refreshing its control IDs. Use `include: "controls"` when you only need the controls. Tab listing, network reads, waits, and snapshots on different tabs can run in parallel. Actions run one at a time. A snapshot that creates control IDs and an action that uses them on the same tab should run in order.
+Use `zen_snapshot({ include: "text", maxChars: 4000 })` to read the viewport without returning or refreshing its control IDs. Use `include: "controls"` when you only need the controls. Independent reads (tab listing, network reads, waits, text-only snapshots, and control snapshots on different tabs) can run in parallel, up to 8 at once. Actions run one at a time in order, and conflicting requests wait in a bounded FIFO queue (up to 16 pending, 25-second timeout).
 
 To format existing editor text, call `zen_select_text` with the editor's control ID, then call `zen_click` on the formatting button, such as **Bold**. Both IDs can come from the same snapshot. If the toolbar appears only after selecting text, take a new snapshot while the selection is active.
 
 After opening or navigating a tab, a snapshot can wait up to eight seconds for the page to settle. If a site updates its content after load, use `zen_wait` with `urlContains` or `textContains` (or both). If navigation interrupts a click reply, the tool can return `status: "navigated"` with `clickConfirmed: false`. Inspect the resulting page before retrying the click.
 
-Shared pages show a labeled agent cursor from connection until sharing ends. It keeps the last tool label between calls, updates when a new call comes in, and moves directly to the target when the agent clicks or types. The toolbar badge shows `…` during a tool call and `!` when it needs a decision.
+A click normally acknowledges event dispatch. For confirmation, pass `expect: { pressed: true }` to wait for an ARIA toggle state, or `expect: { textContains: "Comment posted" }` to wait for visible text in the resulting viewport (`zen_wait` searches page text instead). Both click tools report `acknowledgement` (`event_dispatched` or `navigation_observed`), `verification` (`not_requested`, `matched`, `timeout`, or `unavailable`), and `effectVerified`. Set `timeoutMs` up to 20,000 (default 6,000) for slower feedback.
+
+Shared pages show a labeled agent cursor from connection until sharing ends. It keeps the last tool label between calls, updates when a new call comes in, and moves directly to the target when the agent clicks or types. The toolbar badge shows `…` while a tool call is running or queued and `!` when it needs a decision.
+
+After `zen_scroll`, take a snapshot with `scope: "viewport"` to get controls in the new view. A viewport control ID can only be used while its control remains in view. A scroll result with `atBottom: true` marks the end of the currently loaded content. An infinite feed can still load more and increase `maxScrollY`.
 
 To debug page loading, start capture before navigating within the same origin or reloading. You can do this on the original tab with session approval, or use `zen_tab_create` and start capture on the returned tab ID. The capture reports top-frame HTTP request methods, paths, status codes, durations, and failures. It keeps up to 150 entries in memory. Query strings, fragments, request headers, and bodies are omitted. Paths may contain private information.
 

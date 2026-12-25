@@ -73,6 +73,7 @@ async function share(t) {
       },
       connect(id) {
         const port = makePort();
+        const documentId = tabs.get(id).documentId ?? id;
         pagePorts.set(id, port);
         port.handlers = {};
         port.postMessage = message => {
@@ -81,11 +82,12 @@ async function share(t) {
           if (custom) return custom(message);
           const { type, deltaY } = message.args ?? {};
           const results = {
+            begin: { documentId },
             snapshot: message.args?.include === 'text' ? { tabId: id, text: 'Visible page' } : { tabId: id },
             prepare: { label: 'Save' },
             execute: {
               pointer_click: { status: 'clicked', method: 'pointer', trusted: false },
-              scroll: { status: 'scrolling', deltaY },
+              scroll: { status: 'scrolled', deltaY, movedBy: deltaY, scrollY: deltaY, atBottom: false },
               select_text: { status: 'selected' },
             }[type] ?? { status: 'clicked' },
           };
@@ -134,7 +136,7 @@ async function share(t) {
     await popupMessage('decide', { id: approval.id, clientId: approval.clientId, decision });
     return response(approval.id);
   }
-  return { browser, request, decide, popupMessage, tabs, pagePorts, pageEvents };
+  return { browser, host, request, decide, popupMessage, tabs, pagePorts, pageEvents };
 }
 
 test('all-tool approval is scoped to one session and its tabs', async t => {
@@ -212,8 +214,25 @@ test('scroll is bounded and only moves the page after approval', async t => {
   assert.equal((await popupMessage('status')).approval.label, 'Scroll down 480 pixels');
   assert.equal(pageEvents.at(-1).activity, 'scroll');
   assert.equal(pageEvents.some(event => event.type === 'scroll'), false);
-  assert.deepEqual((await decide('approve')).result, { status: 'scrolling', deltaY: 480 });
+  assert.deepEqual((await decide('approve')).result, {
+    status: 'scrolled', deltaY: 480, movedBy: 480, scrollY: 480, atBottom: false,
+  });
   assert.deepEqual(pageEvents.filter(event => event.type === 'scroll').map(event => event.op), ['preview', 'execute']);
+});
+
+test('scroll after reload waits for the new document and can run before the tab finishes loading', async t => {
+  const { request, decide, tabs, pagePorts, pageEvents } = await share(t);
+  await request('connect');
+  await decide('session');
+  assert.equal((await request('tab_reload', { tabId: 1 })).result.status, 'reloading');
+  const scroll = request('scroll', { deltaY: 350 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pageEvents.some(event => event.op === 'execute' && event.type === 'scroll'), false);
+  tabs.get(1).documentId = 10;
+  pagePorts.get(1)?.disconnect();
+  const result = (await scroll).result;
+  assert.equal(tabs.get(1).status, 'loading');
+  assert.equal(result.movedBy, 350);
 });
 
 test('selecting existing text follows the normal approval flow', async t => {
@@ -245,6 +264,78 @@ test('tab listing can finish while a compact snapshot is in flight', async t => 
   sendSnapshot();
   assert.equal((await snapshot).result.text, 'Visible page');
   assert.equal((await snapshot).result.controls, undefined);
+});
+
+test('competing actions queue in order and a canceled queued action never runs', async t => {
+  const { host, request, decide, pagePorts, pageEvents } = await share(t);
+  await request('connect');
+  await decide('session');
+  const page = pagePorts.get(1);
+  let release;
+  page.handlers.execute = message => {
+    if (message.args.target === 'first') {
+      release = () => page.onMessage.emit({ id: message.id, result: { status: 'clicked' } });
+    } else {
+      page.onMessage.emit({ id: message.id, result: { status: 'clicked' } });
+    }
+  };
+  const first = request('click', { target: 'first' });
+  const second = request('click', { target: 'second' });
+  host.onMessage.emit({
+    kind: 'request', clientId: 'approved-client', id: 'canceled', op: 'click', args: { target: 'skip' },
+  });
+  host.onMessage.emit({ kind: 'cancel', clientId: 'approved-client', id: 'canceled' });
+  assert.equal((await request('tab_list')).result.length, 1);
+  for (let attempt = 0; !release && attempt < 30; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(typeof release, 'function');
+  assert.deepEqual(pageEvents.filter(event => event.op === 'execute').map(event => event.args.target), ['first']);
+  release();
+  assert.equal((await first).result.status, 'clicked');
+  assert.equal((await second).result.status, 'clicked');
+  assert.deepEqual(pageEvents.filter(event => event.op === 'execute').map(event => event.args.target), ['first', 'second']);
+});
+
+test('clicks distinguish dispatch from an observed result', async t => {
+  const { request, decide, pagePorts } = await share(t);
+  await request('connect');
+  await decide('session');
+  const page = pagePorts.get(1);
+  let checks = 0;
+  page.handlers.click_state = message => {
+    checks += 1;
+    page.onMessage.emit({ id: message.id, result: checks > 1 });
+  };
+  const click = (await request('click', { target: 'like', expect: { pressed: true } })).result;
+  assert.equal(click.acknowledgement, 'event_dispatched');
+  assert.equal(click.verification, 'matched');
+  assert.equal(click.effectVerified, true);
+  const unverified = (await request('click', { target: 'hide' })).result;
+  assert.equal(unverified.verification, 'not_requested');
+  assert.equal(unverified.effectVerified, false);
+  page.handlers.ready = message => page.onMessage.emit({ id: message.id, result: false });
+  const timeout = (await request('click', {
+    target: 'comment', expect: { textContains: 'New comment', timeoutMs: 250 },
+  })).result;
+  assert.equal(timeout.status, 'clicked');
+  assert.equal(timeout.verification, 'timeout');
+  assert.equal(timeout.effectVerified, false);
+});
+
+test('a snapshot retries a transient empty viewport after an action', async t => {
+  const { request, decide, pagePorts } = await share(t);
+  await request('connect');
+  await decide('session');
+  await request('scroll', { deltaY: 320 });
+  const page = pagePorts.get(1);
+  let attempts = 0;
+  page.handlers.snapshot = message => {
+    attempts += 1;
+    page.onMessage.emit({ id: message.id, result: { text: attempts === 1 ? '' : 'The new post' } });
+  };
+  assert.equal((await request('snapshot', { include: 'text' })).result.text, 'The new post');
+  assert.equal(attempts, 2);
 });
 
 test('a click losing its reply to navigation reports the observation without confirming the click', async t => {

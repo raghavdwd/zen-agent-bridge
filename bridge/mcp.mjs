@@ -59,15 +59,23 @@ register('zen_snapshot', 'snapshot', 'Wait briefly for a shared page to settle a
   tabId: optionalTabId,
   include: z.enum(['text', 'controls', 'both']).optional().describe('Defaults to both. Use text to read without refreshing control IDs.'),
   maxChars: z.number().int().min(1).max(14_000).optional().describe('Maximum visible text characters. Defaults to 14,000.'),
+  scope: z.enum(['viewport', 'page']).optional().describe('Viewport is the default. Use page to include off-screen content within the scan limit.'),
 }, true);
 register('zen_wait', 'wait', 'Wait for a shared tab to finish loading and optionally match a URL substring or expected visible text. Use it after a click or opening a tab when the next page is still loading.', {
   tabId: optionalTabId,
   urlContains: z.string().min(1).max(512).optional(),
   textContains: z.string().min(1).max(512).optional().describe('Case-insensitive substring of visible page text.'),
+  scope: z.enum(['viewport', 'page']).optional().describe('Text search scope. Defaults to viewport.'),
   timeoutMs: z.number().int().min(250).max(15_000).optional().describe('Wait limit in milliseconds. Defaults to 8,000.'),
 }, true);
-register('zen_click', 'click', 'Click a control from the latest snapshot of this tab.', { tabId: optionalTabId, target: controlId });
-register('zen_pointer_click', 'pointer_click', 'Hit-test a control from the latest snapshot and dispatch pointer and mouse events at its visible coordinates. Events are synthetic and cannot satisfy sites that require trusted user input.', { tabId: optionalTabId, target: controlId });
+const clickExpectation = z.object({
+  pressed: z.boolean().optional().describe('Expected aria-pressed state of the clicked control.'),
+  textContains: z.string().trim().min(1).max(512).optional().describe('Expected case-insensitive text in the resulting viewport.'),
+  timeoutMs: z.number().int().min(250).max(20_000).optional().describe('Verification wait in milliseconds. Defaults to 6,000.'),
+}).refine(expect => expect.pressed !== undefined || expect.textContains !== undefined).optional();
+const clickInput = { tabId: optionalTabId, target: controlId, expect: clickExpectation };
+register('zen_click', 'click', 'Dispatch a click on a control from the latest snapshot. Use expect to check an observable result such as the pressed state or visible text.', clickInput);
+register('zen_pointer_click', 'pointer_click', 'Hit-test a control from the latest snapshot and dispatch pointer and mouse events at its visible coordinates. Use expect to check an observable result. The events are synthetic.', clickInput);
 register('zen_type', 'type', 'Replace the contents of a typeable control from the latest snapshot with plain text. Supports text inputs, textareas, and contenteditable editors, including inside page components.', { tabId: optionalTabId, target: controlId, text: z.string().max(2_000) });
 register('zen_select_text', 'select_text', 'Select existing text in a control with selectText enabled in the latest snapshot. Follow with zen_click on the editor’s formatting toolbar, such as Bold. The selection preserves current control IDs.', {
   tabId: optionalTabId,
@@ -75,9 +83,10 @@ register('zen_select_text', 'select_text', 'Select existing text in a control wi
   text: z.string().min(1).max(2_000).refine(value => !value.includes('\0')).optional()
     .describe('Exact text to select. It must occur once in the editor. Omit text to select the whole editor.'),
 });
-register('zen_scroll', 'scroll', 'Scroll a shared page vertically and show the agent cursor. Uses CSS pixels with positive values scrolling down.', {
+register('zen_scroll', 'scroll', 'Scroll a shared page and report its actual movement and current boundary. Follow with a viewport snapshot to discover the new controls.', {
   tabId: optionalTabId,
   deltaY: z.number().int().min(-2_000).max(2_000).refine(value => value !== 0).describe('Signed scroll distance in CSS pixels.'),
+  target: controlId.optional().describe('A control from the latest snapshot. Scroll its nearest scrollable container, or the page if it has none.'),
 });
 register('zen_tab_list', 'tab_list', 'List tabs available to this sharing session and whether their pages are accessible.', {}, true);
 register('zen_tab_create', 'tab_create', 'Open an HTTP or HTTPS URL in a new tab. The page is accessible within the requested origin. Use the returned tab ID to target it.', {

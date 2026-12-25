@@ -4,14 +4,17 @@ const APPROVAL_TIME = 42_000;
 const MAX_MANAGED_TABS = 8;
 const READ_OPS = new Set(['tab_list', 'snapshot', 'wait', 'network_read']);
 const READ_LIMIT = 8;
+const QUEUE_LIMIT = 16;
+const QUEUE_TIMEOUT = 25_000;
 const READY_TIMEOUT = 8_000;
 const NAVIGATION_SETTLE = 300;
+const EMPTY_SNAPSHOT_GRACE = 1_200;
 const POPUP = browser.runtime.getURL('popup.html');
 let session;
 let notice = '';
 
 function updateBadge() {
-  const badge = session?.work?.approval ? '!' : session?.work || session?.reads.size ? '…' : session ? 'ON' : '';
+  const badge = session?.work?.approval ? '!' : session?.work || session?.reads.size || session?.queue.length ? '…' : session ? 'ON' : '';
   browser.action.setBadgeText({ text: badge }).catch(() => {});
   browser.action.setBadgeBackgroundColor({ color: badge === '!' ? '#925400' : '#246251' }).catch(() => {});
 }
@@ -34,7 +37,14 @@ function endSession(current, message) {
   if (current.work) {
     const work = current.work;
     if (work.clickPending && work.tab.navigation !== work.clickNavigation) {
-      respond(current, work, { status: 'navigated', clickConfirmed: false, sharingEnded: true });
+      respond(current, work, {
+        status: 'navigated',
+        clickConfirmed: false,
+        sharingEnded: true,
+        acknowledgement: 'navigation_observed',
+        verification: work.expect ? 'unavailable' : 'not_requested',
+        effectVerified: false,
+      });
     } else {
       respond(current, work, undefined, message);
     }
@@ -45,6 +55,10 @@ function endSession(current, message) {
     respond(current, read, undefined, message);
   }
   current.reads.clear();
+  for (const work of current.queue.splice(0)) {
+    clearTimeout(work.timeout);
+    respond(current, work, undefined, message);
+  }
   current.page?.disconnect();
   for (const tab of current.tabs.values()) tab.page?.disconnect();
   current.tabs.clear();
@@ -59,6 +73,29 @@ function finish(current, work, result, error) {
   else current.work = undefined;
   respond(current, work, result, error);
   updateBadge();
+  void Promise.resolve().then(() => drainQueue(current));
+}
+
+function controlConflict(left, right) {
+  return left?.usesControls && right.usesControls && left.tabId === right.tabId;
+}
+
+function drainQueue(current) {
+  if (session !== current || Date.now() >= current.expiresAt) return;
+  for (let index = 0; index < current.queue.length;) {
+    const work = current.queue[index];
+    const earlier = current.queue.slice(0, index);
+    const conflicts = controlConflict(current.work, work) ||
+      [...current.reads.values()].some(active => controlConflict(active, work)) ||
+      earlier.some(pending => controlConflict(pending, work) || (!pending.readOnly && !work.readOnly));
+    if ((work.readOnly ? current.reads.size >= READ_LIMIT : current.work) || conflicts) {
+      index += 1;
+      continue;
+    }
+    current.queue.splice(index, 1);
+    clearTimeout(work.timeout);
+    void runRequest(current, work);
+  }
 }
 
 class PageTransportError extends Error {}
@@ -218,7 +255,8 @@ async function attachPage(current, tab, info) {
     const page = openPage(tab.tabId);
     trackPage(current, tab, page, info.url);
     try {
-      await page.request('begin', { url: info.url, expiresAt: current.expiresAt });
+      const handshake = await page.request('begin', { url: info.url, expiresAt: current.expiresAt });
+      page.documentId = handshake?.documentId;
       if (tab.page !== page || !canOpenPage(current, tab)) throw new Error('The shared page changed.');
       renderActivity(current, page);
       return page;
@@ -244,17 +282,43 @@ async function restoreActivity(current, tab) {
   }
 }
 
-async function pageFor(current, work, tab, info) {
+async function pageFor(current, work, tab, info, allowLoading = false) {
   if (tab === current && current.client.permission !== 'session') {
     if (!current.page) throw new PageTransportError('The shared page closed or navigated.');
     return current.page;
   }
   info ??= await inspectTab(tab);
-  if (info.status === 'loading') throw new Error('This tab is still loading. Try again when it finishes.');
+  if (info.status === 'loading' && !allowLoading) throw new Error('This tab is still loading. Try again when it finishes.');
   if (!isWorking(current, work)) throw new Error('The request is no longer active.');
   const page = await attachPage(current, tab, info);
   if (!isWorking(current, work)) throw new Error('The request is no longer active.');
   return page;
+}
+
+function isPageChange(error) {
+  return error instanceof PageTransportError || [
+    'The shared page changed.', 'This page is no longer shared.', 'The tab changed before sharing could start.',
+  ].includes(error.message);
+}
+
+async function pageForScroll(current, work) {
+  const deadline = Date.now() + READY_TIMEOUT;
+  const { tab, args } = work;
+  while (isWorking(current, work)) {
+    const info = await waitForTab(current, work, deadline, { complete: false });
+    const navigation = tab.navigation;
+    try {
+      const page = await pageFor(current, work, tab, info, true);
+      if (args.target && page !== work.page) throw new Error('The page changed. Get a new viewport snapshot to target this scroll.');
+      const previousDocument = (info.status === 'loading' || tab.reloadPending) && page.documentId === tab.loadingDocument;
+      if (!previousDocument && await page.request('scroll_ready')) return page;
+    } catch (error) {
+      if (!isPageChange(error) && navigation === tab.navigation) throw error;
+    }
+    if (Date.now() >= deadline) throw new Error('Timed out waiting for the tab to become scrollable.');
+    await pause(100);
+  }
+  throw new Error('The scroll request is no longer active.');
 }
 
 async function readReadyPage(current, work, args) {
@@ -270,20 +334,20 @@ async function readReadyPage(current, work, args) {
     const navigation = work.tab.navigation;
     try {
       const page = await pageFor(current, work, work.tab, info);
-      const ready = await page.request('ready', { textContains });
+      const ready = await page.request('ready', { textContains, viewport: args.scope !== 'page' });
       if (ready && isWorking(current, work) && navigation === work.tab.navigation) {
         if (work.op === 'wait') return { tabId: work.tab.tabId, url: info.url, status: 'ready' };
         const result = await page.request('snapshot', {
           include: args.include === 'text' || args.include === 'controls' ? args.include : 'both',
           maxChars: Number.isInteger(args.maxChars) ? Math.max(1, Math.min(14_000, args.maxChars)) : 14_000,
+          scope: args.scope === 'page' ? 'page' : 'viewport',
         });
-        if (navigation === work.tab.navigation) return { ...result, tabId: work.tab.tabId };
+        const emptyWhileSettling = (result.text !== undefined || result.controls !== undefined) &&
+          !result.text && !result.controls?.length && Date.now() - (work.tab.changedAt ?? 0) < EMPTY_SNAPSHOT_GRACE;
+        if (!emptyWhileSettling && navigation === work.tab.navigation) return { ...result, tabId: work.tab.tabId };
       }
     } catch (error) {
-      const pageChanged = error instanceof PageTransportError || [
-        'The shared page changed.', 'This page is no longer shared.', 'The tab changed before sharing could start.',
-      ].includes(error.message);
-      if (!pageChanged && navigation === work.tab.navigation) throw error;
+      if (!isPageChange(error) && navigation === work.tab.navigation) throw error;
     }
     if (Date.now() >= deadline) throw new Error(timeoutError);
     await pause(100);
@@ -296,21 +360,56 @@ async function executeClick(current, work) {
   work.clickPending = true;
   work.clickNavigation = tab.navigation;
   tab.changedAt = Date.now();
+  let result;
   try {
-    return await page.request('execute', args);
+    result = await page.request('execute', args);
   } catch (error) {
     if (!(error instanceof PageTransportError)) throw error;
     for (let attempt = 0; attempt < 6 && isWorking(current, work); attempt += 1) {
       if (tab.navigation !== work.clickNavigation) {
-        return { status: 'navigated', clickConfirmed: false };
+        result = { status: 'navigated', clickConfirmed: false };
+        break;
       }
       await pause(100);
     }
-    throw new Error('The click result could not be confirmed. Inspect the tab before retrying.');
+    if (!result) throw new Error('The click result could not be confirmed. Inspect the tab before retrying.');
   } finally {
     work.clickPending = false;
     if (page !== tab.page) page.disconnect();
   }
+  const acknowledgement = result.status === 'clicked' ? 'event_dispatched' : 'navigation_observed';
+  const verification = work.expect ? await verifyClick(current, work) : 'not_requested';
+  return { ...result, acknowledgement, verification, effectVerified: verification === 'matched' };
+}
+
+async function verifyClick(current, work) {
+  const { expect, args, tab } = work;
+  const deadline = Date.now() + expect.timeoutMs;
+  while (isWorking(current, work) && Date.now() < deadline) {
+    try {
+      if (expect.pressed !== undefined && (tab.page !== work.page || !work.page)) return 'unavailable';
+      if (expect.pressed !== undefined) {
+        const pressed = await work.page.request('click_state', { target: args.target });
+        if (pressed === null) return 'unavailable';
+        if (pressed !== expect.pressed) {
+          await pause(150);
+          continue;
+        }
+      }
+      if (!expect.textContains) return 'matched';
+      let page = tab.page;
+      if (page !== work.page || tab.navigation !== work.clickNavigation) {
+        const info = await waitForTab(current, work, deadline);
+        page = await pageFor(current, work, tab, info);
+      }
+      if (await page.request('ready', { textContains: expect.textContains, viewport: true })) return 'matched';
+    } catch (error) {
+      if (Date.now() >= deadline) break;
+      if (!(error instanceof PageTransportError)) return 'unavailable';
+    }
+    await pause(150);
+  }
+  return 'timeout';
 }
 
 async function execute(current, work) {
@@ -322,7 +421,6 @@ async function execute(current, work) {
     case 'pointer_click':
     case 'type':
     case 'select_text':
-    case 'scroll':
       await page.request('preview', { type: op, target: args.target });
       await pause(160);
       if (isWorking(current, work)) {
@@ -330,6 +428,16 @@ async function execute(current, work) {
           ? await executeClick(current, work) : await page.request('execute', args);
       }
       break;
+    case 'scroll': {
+      const scrollPage = await pageForScroll(current, work);
+      if (!isWorking(current, work)) return;
+      await scrollPage.request('preview', { type: op, target: args.target });
+      await pause(160);
+      if (!isWorking(current, work)) return;
+      tab.changedAt = Date.now();
+      result = await scrollPage.request('execute', args);
+      break;
+    }
     case 'tab_create': {
       if (current.tabs.size >= MAX_MANAGED_TABS) throw new Error('Close an agent-created tab before opening another.');
       const url = webUrl(args.url);
@@ -353,7 +461,14 @@ async function execute(current, work) {
     case 'tab_reload':
       await waitForTab(current, work, Date.now() + READY_TIMEOUT, { complete: false });
       if (!isWorking(current, work)) return;
-      await browser.tabs.reload(tab.tabId);
+      tab.loadingDocument = tab.page?.documentId;
+      tab.reloadPending = true;
+      try {
+        await browser.tabs.reload(tab.tabId);
+      } catch (error) {
+        tab.reloadPending = false;
+        throw error;
+      }
       result = { tabId: tab.tabId, status: 'reloading' };
       break;
     case 'tab_close':
@@ -392,7 +507,7 @@ async function describeTabs(current) {
   return tabs.filter(Boolean);
 }
 
-async function handleRequest(current, request) {
+function handleRequest(current, request) {
   if (session !== current || !current.ready) return;
   if (Date.now() >= current.expiresAt) {
     endSession(current, 'Sharing expired.');
@@ -403,30 +518,44 @@ async function handleRequest(current, request) {
     respond(current, request, undefined, 'Approve this client’s connection in Zen first.');
     return;
   }
+  if (pairing && (current.work?.op === 'connect' || current.queue.some(work => work.op === 'connect'))) {
+    respond(current, request, undefined, 'A connection request is already waiting for approval in Zen.');
+    return;
+  }
 
   const { op } = request;
   const args = request.args || {};
   const readOnly = READ_OPS.has(op);
   const tabId = args.tabId ?? current.tabId;
-  const usesControls = (op === 'snapshot' && args.include !== 'text') || ['click', 'pointer_click', 'type', 'select_text'].includes(op);
-  const controlConflict = usesControls && (
-    current.work?.usesControls && current.work.tabId === tabId ||
-    [...current.reads.values()].some(read => read.usesControls && read.tabId === tabId)
-  );
-  if ((!readOnly && current.work) || (readOnly && current.reads.size >= READ_LIMIT) || controlConflict) {
-    respond(current, request, undefined, controlConflict
-      ? 'A control snapshot or action on this tab is still in progress.'
-      : readOnly ? 'Too many Zen reads are in progress.' : 'Another Zen action is still in progress.');
+  const usesControls = (op === 'snapshot' && args.include !== 'text') || (op === 'scroll' && args.target !== undefined) ||
+    ['click', 'pointer_click', 'type', 'select_text'].includes(op);
+  if (current.queue.length >= QUEUE_LIMIT) {
+    respond(current, request, undefined, 'The Zen request queue is full.');
     return;
   }
-  const work = { id: request.id, clientId: request.clientId, op, readOnly, tabId, usesControls };
+  const work = { id: request.id, clientId: request.clientId, op, input: args, readOnly, tabId, usesControls };
+  work.timeout = setTimeout(() => {
+    const index = current.queue.indexOf(work);
+    if (index === -1) return;
+    current.queue.splice(index, 1);
+    respond(current, work, undefined, 'The request expired while waiting in the Zen queue.');
+    updateBadge();
+    drainQueue(current);
+  }, QUEUE_TIMEOUT);
+  current.queue.push(work);
+  drainQueue(current);
+}
+
+async function runRequest(current, work) {
+  const { op, input: args, readOnly } = work;
+  const pairing = op === 'connect';
   if (readOnly) current.reads.set(work.id, work);
   else current.work = work;
   updateBadge();
   if (!pairing) announceActivity(current, op);
   try {
     if (pairing) {
-      const label = String(request.args?.label || 'Local MCP client').slice(0, 60);
+      const label = String(args.label || 'Local MCP client').slice(0, 60);
       askApproval(current, work, { op: 'connect', label });
       return;
     }
@@ -449,23 +578,33 @@ async function handleRequest(current, request) {
       finish(current, work, await readReadyPage(current, work, args));
       return;
     }
-    if (['click', 'pointer_click', 'type', 'select_text', 'scroll'].includes(op)) {
-      if (op === 'scroll' && (!Number.isInteger(args.deltaY) || args.deltaY === 0 || Math.abs(args.deltaY) > 2_000)) {
+    if (op === 'scroll') {
+      if (!Number.isInteger(args.deltaY) || args.deltaY === 0 || Math.abs(args.deltaY) > 2_000) {
         throw new Error('Use a signed scroll distance from 1 to 2,000 pixels.');
       }
+      const { deltaY, target } = args;
+      let control;
+      if (target !== undefined) {
+        if (typeof target !== 'string' || !target) throw new Error('Use a control ID from the latest viewport snapshot.');
+        const info = await waitForTab(current, work, Date.now() + READY_TIMEOUT);
+        work.page = await pageFor(current, work, tab, info);
+        control = await work.page.request('prepare', { target, type: op });
+      }
+      work.args = { deltaY, target, control, type: op };
+      if (current.client.permission === 'session') await execute(current, work);
+      else {
+        const direction = deltaY > 0 ? 'down' : 'up';
+        askApproval(current, work, {
+          op,
+          label: `Scroll ${direction} ${Math.abs(deltaY)} pixels${control ? ` near ${control.label}` : ''}`,
+          site: work.page?.url ?? (tab === current ? current.url : tab.origin),
+        });
+      }
+      return;
+    }
+    if (['click', 'pointer_click', 'type', 'select_text'].includes(op)) {
       work.page = await pageFor(current, work, tab);
       if (!isWorking(current, work)) return;
-      if (op === 'scroll') {
-        work.args = { deltaY: args.deltaY, type: op };
-        if (current.client.permission === 'session') await execute(current, work);
-        else {
-          const direction = args.deltaY > 0 ? 'down' : 'up';
-          askApproval(current, work, {
-            op, label: `Scroll ${direction} ${Math.abs(args.deltaY)} pixels`, site: work.page.url ?? current.url,
-          });
-        }
-        return;
-      }
       const { target, text } = args;
       if (typeof target !== 'string' || (op === 'type' && (typeof text !== 'string' || text.length > 2_000))) {
         throw new Error('The action arguments are invalid.');
@@ -476,6 +615,16 @@ async function handleRequest(current, request) {
       }
       const control = await work.page.request('prepare', { target, type: op });
       work.args = { target, text, control, type: op };
+      if ((op === 'click' || op === 'pointer_click') && args.expect !== undefined) {
+        const { pressed, textContains, timeoutMs } = args.expect ?? {};
+        if ((pressed === undefined && textContains === undefined) ||
+            (pressed !== undefined && typeof pressed !== 'boolean') ||
+            (textContains !== undefined && (typeof textContains !== 'string' || !textContains.trim() || textContains.length > 512))) {
+          throw new Error('Set an expected pressed state or up to 512 characters of visible text.');
+        }
+        work.expect = { pressed, textContains, timeoutMs: Number.isInteger(timeoutMs)
+          ? Math.max(250, Math.min(20_000, timeoutMs)) : 6_000 };
+      }
       if (current.client.permission === 'session') await execute(current, work);
       else askApproval(current, work, { op, label: control.label, site: work.page.url ?? current.url, destination: control.destination, text });
       return;
@@ -524,6 +673,7 @@ async function startSharing(tabId) {
     origin: new URL(tab.url).origin,
     tabs: new Map(),
     reads: new Map(),
+    queue: [],
     expiresAt: Date.now() + SHARE_TIME,
   };
   session = current;
@@ -533,8 +683,10 @@ async function startSharing(tabId) {
   try {
     await browser.scripting.executeScript({ target: { tabId }, files: ['page.js'] });
     if (session !== current) return;
-    trackPage(current, current, openPage(tabId), current.url);
-    await current.page.request('begin', { url: current.url, expiresAt: current.expiresAt });
+    const page = openPage(tabId);
+    trackPage(current, current, page, current.url);
+    const handshake = await page.request('begin', { url: current.url, expiresAt: current.expiresAt });
+    page.documentId = handshake?.documentId;
     if (session !== current) return;
 
     current.host = browser.runtime.connectNative(HOST);
@@ -553,6 +705,15 @@ async function startSharing(tabId) {
       } else if (message.kind === 'closed' && current.client?.id === message.clientId) {
         endSession(current, 'The approved client disconnected.');
       } else if (message.kind === 'cancel' || message.kind === 'closed') {
+        const index = current.queue.findIndex(work => work.id === message.id && work.clientId === message.clientId);
+        if (index !== -1) {
+          const [queued] = current.queue.splice(index, 1);
+          clearTimeout(queued.timeout);
+          respond(current, queued, undefined, 'The client canceled the request.');
+          updateBadge();
+          drainQueue(current);
+          return;
+        }
         const work = current.work?.id === message.id || message.kind === 'closed' ? current.work : current.reads.get(message.id);
         if (work?.clientId === message.clientId) finish(current, work, undefined, 'The client canceled the request.');
       }
@@ -623,6 +784,14 @@ browser.tabs.onUpdated.addListener((tabId, change, info) => {
   if (!current) return;
   const tab = tabId === current.tabId ? current : current.tabs.get(tabId);
   if (!tab) return;
+  if (change.status === 'loading' && !tab.loading) {
+    tab.loading = true;
+    tab.loadingDocument = tab.page?.documentId ?? tab.loadingDocument;
+  } else if (change.status === 'complete') {
+    tab.loading = false;
+    tab.reloadPending = false;
+    tab.loadingDocument = undefined;
+  }
   if (change.status === 'loading' || change.url) tab.navigation = (tab.navigation ?? 0) + 1;
   if (change.status || change.url) tab.changedAt = Date.now();
   const clickPage = current.work?.clickPending && current.work.tab === tab ? current.work.page : undefined;
