@@ -49,7 +49,7 @@ function register(name, op, description, inputSchema, readOnlyHint = false) {
   server.registerTool(name, { description, inputSchema, annotations: { readOnlyHint } }, async (args, { signal }) => {
     if (!bridge) {
       return text(endReason
-        ? `${endReason} Ask the user to share a tab in Zen before using zen_connect again.`
+        ? `${endReason} Use zen_connect again only after the user shares a tab or asks you to reconnect.`
         : 'Use zen_connect to request access to a tab shared from Zen.', true);
     }
     try {
