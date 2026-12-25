@@ -220,6 +220,24 @@
     return null;
   }
 
+  function mainFilter() {
+    const hasMain = [...document.querySelectorAll('main, [role="main"]')].some(visible);
+    return element => {
+      let sideContent = false;
+      let pageHeader = false;
+      let inMain = false;
+      for (let node = element; node; node = composedParent(node)) {
+        if (node.matches('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) return true;
+        if (node.matches('nav, aside, [role="navigation"], [role="complementary"], [role="banner"], [role="contentinfo"], [role="search"]')) sideContent = true;
+        if (node.matches('header, footer')) pageHeader = true;
+        // a header or footer inside an article or section belongs to that content
+        if (node.matches('main, [role="main"], article, section')) pageHeader = false;
+        if (node.matches('main, [role="main"]')) inMain = true;
+      }
+      return !sideContent && !pageHeader && (inMain || !hasMain);
+    };
+  }
+
   function shadowRoot(element) {
     // Firefox can expose browser-owned roots on built-in elements.
     return element.shadowRoot ?? (element.localName.includes('-') ? element.openOrClosedShadowRoot : null);
@@ -305,7 +323,7 @@
     throw new Error('The control has no unobstructed click point in the viewport.');
   }
 
-  function plainText(root, limit, budget, visibleOnly = true, inViewport, contextOnly = false) {
+  function plainText(root, limit, budget, visibleOnly = true, include, contextOnly = false) {
     if (!root) return '';
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const parts = [];
@@ -314,7 +332,7 @@
     for (let node = walker.nextNode(); node && length < limit && visited < budget; node = walker.nextNode()) {
       visited += 1;
       const parent = node.parentElement;
-      if (!parent || (inViewport && !inViewport(parent)) ||
+      if (!parent || (include && !include(parent)) ||
           closestAcrossRoots(parent, `${editableSelector}, script, style, template, noscript`) ||
           (contextOnly && closestAcrossRoots(parent, `${controlsSelector}, [role="status"], [role="alert"]`)) ||
           (visibleOnly && !visible(parent))) continue;
@@ -539,6 +557,8 @@
         activity.move('snapshot');
         const viewport = args?.scope !== 'page';
         const inViewport = viewport ? viewportFilter() : undefined;
+        const inMain = args?.mainOnly ? mainFilter() : undefined;
+        const match = args?.match?.map(value => clean(value, 100).toLowerCase());
         const result = {
           title: clean(document.title, 300),
           url,
@@ -551,7 +571,8 @@
           },
         };
         if (args?.include !== 'controls') {
-          result.text = plainText(document.body, args?.maxChars ?? 14_000, viewport ? 80_000 : 8_000, true, inViewport)
+          result.text = plainText(document.body, args?.maxChars ?? 14_000, viewport ? 80_000 : 8_000, true,
+            element => (!inViewport || inViewport(element)) && (!inMain || inMain(element)))
             .slice(0, args?.maxChars ?? 14_000);
         }
         if (args?.include === 'text') return result;
@@ -562,6 +583,7 @@
         let visited = 0;
         let examined = 0;
         let truncated = false;
+        let filteredOut = 0;
         for (const element of pageElements()) {
           if (++visited > (viewport ? 80_000 : 20_000) || examined >= 2_500) {
             truncated = true;
@@ -572,6 +594,10 @@
           examined += 1;
           const details = describe(element);
           if (!details || (!details.click && !details.type) || details.destination?.length > 2_048) continue;
+          if ((match && !match.some(value => details.label.toLowerCase().includes(value))) || (inMain && !inMain(element))) {
+            filteredOut += 1;
+            continue;
+          }
           const group = details.type ? fields : closestAcrossRoots(element, '[role="status"], [role="alert"]') ? notices : others;
           if (group.length < 100) group.push({ element, details });
           else truncated = true;
@@ -582,12 +608,19 @@
           const id = `${prefix}-${index + 1}`;
           const { label, kind, click, type, selectText, state } = entry.details;
           snapshot.set(id, { ...entry, viewport, context: controlContext(entry.element) });
-          return { id, label, kind, click, type, selectText, ...(Object.keys(state).length && { state }) };
+          return {
+            id, label, kind,
+            ...(!click && { click }),
+            ...(type && { type }),
+            ...(selectText && { selectText }),
+            ...(Object.keys(state).length && { state }),
+          };
         });
         return {
           ...result,
           controls,
           controlsTruncated: truncated || candidates.length > 100,
+          ...((match || inMain) && { controlsFilteredOut: filteredOut }),
         };
       }
       if (op === 'prepare') return lookup(args).details;

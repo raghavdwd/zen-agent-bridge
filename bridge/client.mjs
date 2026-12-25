@@ -3,6 +3,14 @@ import { createConnection } from 'node:net';
 import { sockets, REQUEST_TIMEOUT } from './settings.mjs';
 import { readFrames, writeFrame } from './protocol.mjs';
 
+function busyMessage(holder) {
+  const name = holder?.label || 'another client';
+  const advice = `To use it here, ask ${name} to run zen_disconnect, or select Stop sharing in Zen and share the tab again.`;
+  if (holder && !holder.connectedAt) return `The shared Zen tab is reserved by ${name}, which has not been approved yet. ${advice}`;
+  const since = holder && new Date(holder.connectedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return `The shared Zen tab is already connected to ${name}${since ? ` since ${since}` : ''}. ${advice}`;
+}
+
 function openSocket(path) {
   const socket = createConnection(path);
   socket.on('error', () => socket.destroy());
@@ -10,10 +18,10 @@ function openSocket(path) {
   let hello;
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => socket.destroy(), 2_000);
-    hello = accepted => {
+    hello = ({ accepted, holder }) => {
       clearTimeout(timer);
-      if (accepted) resolve();
-      else reject(new Error('The Zen tab is already connected to another client.'));
+      if (accepted === true) resolve();
+      else reject(new Error(busyMessage(holder)));
     };
     socket.once('close', () => {
       clearTimeout(timer);
@@ -24,7 +32,7 @@ function openSocket(path) {
   const pending = new Map();
   readFrames(socket, {
     onMessage(message) {
-      if (message?.kind === 'hello') hello(message.accepted === true);
+      if (message?.kind === 'hello') hello(message);
       if (message?.kind === 'response') {
         const entry = pending.get(message.id);
         if (entry) entry.finish(message.error, message.result);

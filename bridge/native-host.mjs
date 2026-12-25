@@ -14,6 +14,10 @@ if (Buffer.byteLength(path) > 107) throw new Error('The Zen bridge socket path i
 let peer;
 let closing = false;
 
+function cleanLabel(value) {
+  return String(value || '').replace(/[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, '').trim().slice(0, 60);
+}
+
 function sendToBrowser(message) {
   if (!closing) writeFrame(process.stdout, message, true);
 }
@@ -21,7 +25,8 @@ function sendToBrowser(message) {
 const server = createServer(socket => {
   socket.on('error', () => socket.destroy());
   if (peer || closing) {
-    socket.end(`${JSON.stringify({ kind: 'hello', accepted: false })}\n`);
+    const holder = peer && { label: peer.label, connectedAt: peer.connectedAt };
+    socket.end(`${JSON.stringify({ kind: 'hello', accepted: false, holder })}\n`);
     return;
   }
 
@@ -41,6 +46,10 @@ const server = createServer(socket => {
         sendToBrowser({ kind: 'cancel', clientId, id: message.id });
       } else if (message.kind === 'request' && typeof message.op === 'string') {
         const { id, op, args } = message;
+        if (op === 'connect' && !peer.connectedAt) {
+          peer.label = cleanLabel(args?.label);
+          peer.connectId = id;
+        }
         sendToBrowser({ kind: 'request', clientId, id, op, args });
       } else {
         socket.destroy();
@@ -78,6 +87,7 @@ readFrames(process.stdin, {
     if (message?.kind === 'stop') {
       void stop();
     } else if (peer && message?.kind === 'response' && message.clientId === peer.clientId) {
+      if (message.id === peer.connectId && !message.error) peer.connectedAt = Date.now();
       writeFrame(peer.socket, { kind: 'response', id: message.id, result: message.result, error: message.error });
     }
   },

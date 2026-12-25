@@ -341,6 +341,8 @@ async function readReadyPage(current, work, args) {
           include: args.include === 'text' || args.include === 'controls' ? args.include : 'both',
           maxChars: Number.isInteger(args.maxChars) ? Math.max(1, Math.min(14_000, args.maxChars)) : 14_000,
           scope: args.scope === 'page' ? 'page' : 'viewport',
+          match: args.match,
+          mainOnly: args.mainOnly === true,
         });
         const emptyWhileSettling = (result.text !== undefined || result.controls !== undefined) &&
           !result.text && !result.controls?.length && Date.now() - (work.tab.changedAt ?? 0) < EMPTY_SNAPSHOT_GRACE;
@@ -574,6 +576,10 @@ async function runRequest(current, work) {
     }
     work.tab = sharedTab(current, args.tabId);
     const { tab } = work;
+    if (op === 'snapshot' && args.match !== undefined && (!Array.isArray(args.match) || !args.match.length || args.match.length > 8 ||
+        args.match.some(value => typeof value !== 'string' || !value.trim() || value.length > 100))) {
+      throw new Error('Pass 1 to 8 label strings to match, up to 100 characters each.');
+    }
     if (op === 'snapshot' || op === 'wait') {
       finish(current, work, await readReadyPage(current, work, args));
       return;

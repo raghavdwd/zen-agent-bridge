@@ -44,7 +44,7 @@ MCP client
 
 - `popup.js` communicates with `background.js` via `browser.runtime.sendMessage`.
 - `bridge/mcp.mjs` takes an optional client label as `argv[2]` (trimmed, max 60 chars).
-- Only one MCP client may connect to a `native-host.mjs` instance at a time; a second receives `{ kind: "hello", accepted: false }`.
+- Only one MCP client may connect to a `native-host.mjs` instance at a time; a second receives `{ kind: "hello", accepted: false, holder }`, where `holder` has the first client's `label` and `connectedAt` (unset until approved).
 
 ## Queueing, Concurrency & Timeouts
 
@@ -89,7 +89,7 @@ Preserve these unless the user explicitly asks to change the security model:
 - `background.js` and `network.js` share globals through MV3 `background.scripts`; keep both concatenated when evaluating in `test/sharing.test.mjs`.
 - `extension/page.js` guards against re-injection with `globalThis.zenAgentBridgeLoaded`.
 - `shadowRoot(element)` uses `element.openOrClosedShadowRoot` only for custom elements (`localName.includes('-')`) because Firefox can expose browser-owned shadow roots on built-in elements.
-- `snapshot` defaults to `scope: "viewport"` (80,000 visited-node budget vs 20,000 for `"page"`; max 2,500 examined controls; up to 100 entries collected per group in order `fields`, `others`, `notices` (`[role="status"], [role="alert"]`), sliced to 100 total). `state` (`pressed`, `expanded`, `checked`) is omitted when empty.
+- `snapshot` defaults to `scope: "viewport"` (80,000 visited-node budget vs 20,000 for `"page"`; max 2,500 examined controls; up to 100 entries collected per group in order `fields`, `others`, `notices` (`[role="status"], [role="alert"]`), sliced to 100 total). `match` and `mainOnly` filter before the group limits and add `controlsFilteredOut`. `click` is sent only when `false`, `type` and `selectText` only when `true`, and `state` (`pressed`, `expanded`, `checked`) only when non-empty.
 - `execute` deletes only `args.target` from `snapshot` on `click`, `pointer_click`, and `type`; `select_text` preserves all IDs. Stale controls still fail `lookup()` if `describe()` changes.
 - `executeClick` sets `work.clickPending` around dispatch so a transport disconnect during navigation returns `{ status: "navigated", clickConfirmed: false }` instead of prematurely ending review-mode sharing.
 - Click verification (`verifyClick`) returns `acknowledgement` (`event_dispatched` | `navigation_observed`), `verification` (`not_requested` | `matched` | `timeout` | `unavailable`), and `effectVerified`. `expect.pressed` checks `click_state` on the same `work.page` port and connected `lastClick.element`; `expect.textContains` calls `ready` with `viewport: true`. `zen_wait` calls `ready` without `viewport` (full-page text scan, 8,000-node budget).

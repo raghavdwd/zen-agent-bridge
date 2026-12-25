@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { readFrames, writeFrame } from '../bridge/protocol.mjs';
 
 const background = (await Promise.all(['background.js', 'network.js'].map(file =>
   readFile(new URL(`../extension/${file}`, import.meta.url), 'utf8')))).join('\n');
@@ -439,6 +440,57 @@ test('review mode denies unauthorized actions and keeps network captures tab-sco
   assert.deepEqual(Array.from((await request('tab_list')).result, tab => tab.tabId), [1]);
   browser.tabs.onUpdated.emit(1, { status: 'loading' });
   assert.equal((await popupMessage('status')).state, 'off');
+});
+
+test('snapshot filters reach the page and invalid ones are rejected', async t => {
+  const { request, decide, pageEvents } = await share(t);
+  await request('connect');
+  await decide('session');
+  await request('snapshot', { match: ['title', 'post'], mainOnly: true });
+  const { args } = pageEvents.findLast(event => event.op === 'snapshot');
+  assert.deepEqual(Array.from(args.match), ['title', 'post']);
+  assert.equal(args.mainOnly, true);
+  for (const match of ['post', [], [' '], [1], Array(9).fill('post')]) {
+    assert.match((await request('snapshot', { match })).error, /1 to 8/);
+  }
+});
+
+test('a second client learns who holds the shared tab', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'zen-host-'));
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  process.env.XDG_RUNTIME_DIR = dir;
+  const script = fileURLToPath(new URL('../bridge/native-host.mjs', import.meta.url));
+  const host = spawn(process.execPath, [script, 'manifest', 'zen-agent-bridge@local.invalid'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  let first;
+  t.after(async () => {
+    first?.socket.destroy();
+    host.kill();
+    if (runtimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = runtimeDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const messages = [];
+  let wake;
+  readFrames(host.stdout, {
+    native: true,
+    onMessage(message) { messages.push(message); wake?.(); },
+    onInvalid: () => assert.fail('The host sent an invalid frame.'),
+  });
+  async function received(kind) {
+    while (!messages.some(message => message.kind === kind)) await new Promise(resolve => { wake = resolve; });
+    return messages.find(message => message.kind === kind);
+  }
+
+  await received('ready');
+  const { discoverBridge } = await import('../bridge/client.mjs');
+  first = await discoverBridge();
+  await assert.rejects(discoverBridge(), /reserved by another client/);
+  const connecting = first.request('connect', { label: 'Open\u202ECode\n' });
+  const { id, clientId } = await received('request');
+  await assert.rejects(discoverBridge(), /reserved by OpenCode, which has not been approved/);
+  writeFrame(host.stdin, { kind: 'response', id, clientId, result: { status: 'connected' } }, true);
+  await connecting;
+  await assert.rejects(discoverBridge(), /connected to OpenCode since \d{2}:\d{2}\. .*zen_disconnect/);
 });
 
 test('the stdio MCP server advertises the new tools and requires connection', async t => {
