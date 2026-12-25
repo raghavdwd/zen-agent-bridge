@@ -5,7 +5,7 @@ import { readFrames, writeFrame } from './protocol.mjs';
 
 function busyMessage(holder) {
   const name = holder?.label || 'another client';
-  const advice = `To use it here, ask ${name} to run zen_disconnect, or select Disconnect client in the Zen Agent Bridge popup.`;
+  const advice = `To use it here, ask ${name} to run zen_disconnect, or select Disconnect in the Zen Agent Bridge sidebar.`;
   if (holder && !holder.connectedAt) return `The shared Zen tab is reserved by ${name}, which has not been approved yet. ${advice}`;
   const time = value => new Date(value).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   const usage = holder ? ` since ${time(holder.connectedAt)} (last request at ${time(holder.lastRequestAt)})` : '';
@@ -88,7 +88,7 @@ function openSocket(path) {
 
 export async function discoverBridge() {
   const paths = await sockets();
-  let lastError = new Error('In Zen, open Zen Agent Bridge and select Share this tab first.');
+  let lastError = new Error('No Zen tab is shared yet. Ask the user to open the Zen Agent Bridge sidebar on the page and select Give access.');
 
   for (const path of paths) {
     const bridge = openSocket(path);

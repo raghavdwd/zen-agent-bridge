@@ -17,7 +17,7 @@ function text(value, isError = false) {
 }
 
 server.registerTool('zen_connect', {
-  description: 'Connect to the tab shared in Zen. The user can approve all tools for this sharing session, approve everything except button clicks, or review actions individually.',
+  description: 'Connect to the tab shared in Zen. The user can approve all tools for this sharing session, be asked only before button clicks and new sites, or review actions individually.',
   inputSchema: {},
 }, async (_, { signal }) => {
   if (bridge) return text('A Zen tab is already connected.');

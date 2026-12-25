@@ -9,7 +9,11 @@
   "background": { "scripts": ["background.js", "network.js"] },
   "action": {
     "default_title": "Zen Agent Bridge",
-    "default_popup": "popup.html",
+    "default_icon": "icon.png"
+  },
+  "sidebar_action": {
+    "default_title": "Zen Agent Bridge",
+    "default_panel": "sidebar.html",
     "default_icon": "icon.png"
   },
   "icons": { "64": "icon.png" },

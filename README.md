@@ -1,6 +1,6 @@
 # Zen Agent Bridge
 
-Share an open Zen tab with an MCP client running on the same Linux account. The client can inspect pages, interact with controls, open tabs, and debug HTTP requests. In Zen you can review every action, be asked only before button clicks, or approve everything for the current sharing session.
+Share an open Zen tab with an MCP client running on the same Linux account. The client can inspect pages, interact with controls, open tabs, and debug HTTP requests. A sidebar in Zen shows what the agent is doing in each tab, and you choose when it has to ask you first.
 
 ## Set up
 
@@ -15,18 +15,22 @@ node bridge/setup.mjs install
 
 The setup script registers the companion in the Firefox-compatible native messaging directory under your account. It prints the exact MCP command and arguments for that installation. Add them to your client and restart or reload its MCP configuration. The last argument is the client name shown when Zen asks you to approve the connection. Set a different name for each client you configure.
 
-In Zen, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `extension/manifest.json`. Open **Zen Agent Bridge** from Zen’s extensions menu. You can pin it to the toolbar to keep the sharing badge visible. Reload the add-on after restarting Zen. A persistent Firefox release installation uses a signed add-on.
+In Zen, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `extension/manifest.json`. Select **Zen Agent Bridge** in Zen’s extensions menu to open or close its sidebar. You can pin it to the toolbar to keep the sharing badge visible. Zen doesn’t show sidebars in its little windows, so use a normal window. Reload the add-on after restarting Zen. A persistent Firefox release installation uses a signed add-on.
 
 ## Share a page
 
-1. Open the tab you want to share. In the extension, select **Share this tab**.
-2. Ask your agent to run `zen_connect`. Open the extension when its badge shows `!` and check the client name.
-3. Choose how much the client can do until sharing ends:
-   - **Review each action**: it can read the page, and you approve each action as it comes up.
-   - **Ask before button clicks**: it can also type, scroll, open tabs, follow links and capture network requests. You approve every other click, such as **Post**, **Send** or **Delete**. A link is judged by its HTML, so a site can still attach an action to one.
-   - **Approve everything for session**: it can use all tools without asking.
-4. Select **Disconnect client** to free the tab for a different client while it stays shared. The next client needs its own approval and gets no access to tabs the first one opened. The popup shows how long the current client has been idle.
-5. Select **Stop sharing** at any point. Sharing also ends when the original tab closes, when the approved client disconnects, or when the 15-minute timer expires. Unless you review each action, the original tab can navigate and reload within the same origin. Leaving that origin ends sharing. With **Review each action**, changing the original tab’s URL or reloading it ends sharing. Tabs opened by the agent stay open when sharing ends.
+1. Open the page, open the sidebar and select **Give access**. The agent can use this tab and open up to eight more. It acts as you on every site you’re logged in to.
+2. Ask your agent to run `zen_connect`, then check the client name in the sidebar.
+3. Choose when it should ask you, then select **Allow**:
+   - **Every time**: it can read the page, and you approve everything else.
+   - **Before clicking buttons**: it can also type, scroll, follow links, capture network requests and open tabs on sites it already uses. You approve every other click, such as **Post**, **Send** or **Delete**, and each new site it wants to open. A link is judged by its HTML, so a site can still attach an action to one.
+   - **Never**: it can use all tools and open any site without asking.
+4. Follow along under **Tabs it can use**. Each tab shows what the agent is doing or did last, and **Earlier** lists up to seven previous actions. Text the agent typed isn’t kept there. Select a tab’s title to go to it.
+5. Select **Add 15 min** to keep going, up to an hour from now.
+6. Select **Disconnect** to free the tab for a different client while it stays shared. The next client needs its own approval and gets no access to tabs the first one opened.
+7. Select **Stop sharing** at any point. Sharing also ends when the original tab closes, when the approved client disconnects, or when the time runs out. The original tab can navigate and reload within the same origin, and leaving that origin ends sharing. If you chose **Every time**, changing the original tab’s URL or reloading it ends sharing. Tabs opened by the agent stay open when sharing ends.
+
+Requests expire after 42 seconds. If the sidebar is closed, they open in a small window instead.
 
 For a first try, ask your agent to use `zen_connect` to connect to the tab and `zen_snapshot` to tell you which controls are on the page.
 
@@ -43,7 +47,7 @@ For a first try, ask your agent to use `zen_connect` to connect to the tab and `
 | `zen_tab_list` | Lists the original tab and tabs created during the current session. |
 | `zen_tab_create` | Opens an HTTP or HTTPS URL and returns the new tab ID. Tabs open in the background by default. |
 | `zen_tab_focus` | Brings a shared tab to the foreground. |
-| `zen_tab_reload` | Reloads a tab on its shared origin. The original tab can't be reloaded while you review each action. |
+| `zen_tab_reload` | Reloads a tab on its shared origin. The original tab can't be reloaded when it asks every time. |
 | `zen_tab_close` | Closes an agent-created tab. |
 | `zen_network_start` | Starts a fresh network capture for a tab. |
 | `zen_network_read` | Reads recent requests while capture is running or after it stops. |
@@ -70,7 +74,7 @@ Shared pages show a labeled agent cursor from connection until sharing ends. It 
 
 After `zen_scroll`, take a snapshot with `scope: "viewport"` to get controls in the new view. A viewport control ID can only be used while its control remains in view. A scroll result with `atBottom: true` marks the end of the currently loaded content. An infinite feed can still load more and increase `maxScrollY`.
 
-To debug page loading, start capture before navigating within the same origin or reloading. You can do this on the original tab unless you review each action, or use `zen_tab_create` and start capture on the returned tab ID. The capture reports top-frame HTTP request methods, paths, status codes, durations, and failures. It keeps up to 150 entries in memory. Query strings, fragments, request headers, and bodies are omitted. Paths may contain private information.
+To debug page loading, start capture before navigating within the same origin or reloading. You can do this on the original tab unless it asks every time, or use `zen_tab_create` and start capture on the returned tab ID. The capture reports top-frame HTTP request methods, paths, status codes, durations, and failures. It keeps up to 150 entries in memory. Query strings, fragments, request headers, and bodies are omitted. Paths may contain private information.
 
 ## Access scope
 

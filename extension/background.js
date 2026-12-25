@@ -1,7 +1,9 @@
 const HOST = 'local.zen_agent_bridge';
 const SHARE_TIME = 15 * 60_000;
+const MAX_SHARE_TIME = 60 * 60_000;
 const APPROVAL_TIME = 42_000;
 const MAX_MANAGED_TABS = 8;
+const HISTORY_LIMIT = 8;
 const READ_OPS = new Set(['tab_list', 'snapshot', 'wait', 'network_read']);
 const READ_LIMIT = 8;
 const QUEUE_LIMIT = 16;
@@ -9,14 +11,37 @@ const QUEUE_TIMEOUT = 25_000;
 const READY_TIMEOUT = 8_000;
 const NAVIGATION_SETTLE = 300;
 const EMPTY_SNAPSHOT_GRACE = 1_200;
-const POPUP = browser.runtime.getURL('popup.html');
+const PANEL = browser.runtime.getURL('sidebar.html');
+const sidebars = new Set();
 let session;
 let notice = '';
+let approvalWindow;
 
 function updateBadge() {
   const badge = session?.work?.approval ? '!' : session?.work || session?.reads.size || session?.queue.length ? '…' : session ? 'ON' : '';
   browser.action.setBadgeText({ text: badge }).catch(() => {});
   browser.action.setBadgeBackgroundColor({ color: badge === '!' ? '#925400' : '#246251' }).catch(() => {});
+}
+
+function isPanel(url) {
+  return url?.split(/[?#]/)[0] === PANEL;
+}
+
+function openApprovalWindow() {
+  if (sidebars.size || approvalWindow) return;
+  approvalWindow = browser.windows.create({ url: `${PANEL}?window`, type: 'popup', width: 380, height: 560 });
+  approvalWindow.catch(() => { approvalWindow = undefined; });
+}
+
+function closeApprovalWindow() {
+  const opened = approvalWindow;
+  approvalWindow = undefined;
+  opened?.then(({ id }) => browser.windows.remove(id)).catch(() => {});
+}
+
+function recordActivity(tab, work) {
+  work.entry = { op: work.op, state: 'running', at: Date.now() };
+  tab.history = [work.entry, ...(tab.history ?? [])].slice(0, HISTORY_LIMIT);
 }
 
 function respond(current, request, result, error) {
@@ -29,6 +54,7 @@ function respond(current, request, result, error) {
 
 function settleRequests(current, message) {
   clearTimeout(current.work?.timeout);
+  closeApprovalWindow();
   if (current.work) {
     const work = current.work;
     if (work.clickPending && work.tab.navigation !== work.clickNavigation) {
@@ -89,6 +115,7 @@ function releaseClient(current) {
   // the next client must not inherit tabs opened by this one
   for (const tab of current.tabs.values()) tab.page?.disconnect();
   current.tabs.clear();
+  current.history = undefined;
   if (!current.page) {
     endSession(current, 'Sharing stopped because the page was changing. Share the tab again.');
     return;
@@ -105,12 +132,15 @@ function needsApproval(current, work) {
   const { permission } = current.client;
   if (permission === 'session') return false;
   if (permission === 'per_action') return true;
+  if (work.op === 'tab_create') return !current.client.origins.has(new URL(work.args.url).origin);
   return ['click', 'pointer_click'].includes(work.op) && !work.args.control.opensOnly;
 }
 
 function finish(current, work, result, error) {
   if (session !== current || !hasWork(current, work)) return;
   clearTimeout(work.timeout);
+  if (work.approval) closeApprovalWindow();
+  if (work.entry) work.entry.state = work.denied ? 'denied' : error ? 'failed' : 'done';
   if (work.readOnly) current.reads.delete(work.id);
   else current.work = undefined;
   respond(current, work, result, error);
@@ -183,9 +213,11 @@ function openPage(tabId) {
 function askApproval(current, work, approval) {
   if (!isWorking(current, work)) return;
   work.approval = approval;
+  if (work.entry) work.entry.state = 'asking';
   work.deadline = Date.now() + APPROVAL_TIME;
   work.timeout = setTimeout(() => finish(current, work, undefined, 'Approval in Zen expired.'), APPROVAL_TIME);
   updateBadge();
+  openApprovalWindow();
 }
 
 function webUrl(value) {
@@ -499,6 +531,8 @@ async function execute(current, work) {
       }
       const createdTab = { tabId: created.id, origin: url.origin, changedAt: Date.now() };
       current.tabs.set(created.id, createdTab);
+      current.client.origins.add(url.origin);
+      recordActivity(createdTab, work);
       void restoreActivity(current, createdTab);
       result = { tabId: created.id, url: url.href };
       break;
@@ -626,6 +660,7 @@ async function runRequest(current, work) {
     }
     work.tab = sharedTab(current, args.tabId);
     const { tab } = work;
+    recordActivity(tab, work);
     if (op === 'snapshot' && args.match !== undefined && (!Array.isArray(args.match) || !args.match.length || args.match.length > 8 ||
         args.match.some(value => typeof value !== 'string' || !value.trim() || value.length > 100))) {
       throw new Error('Pass 1 to 8 label strings to match, up to 100 characters each.');
@@ -639,6 +674,8 @@ async function runRequest(current, work) {
         throw new Error('Use a signed scroll distance from 1 to 2,000 pixels.');
       }
       const { deltaY, target } = args;
+      const direction = deltaY > 0 ? 'down' : 'up';
+      work.entry.label = direction;
       let control;
       if (target !== undefined) {
         if (typeof target !== 'string' || !target) throw new Error('Use a control ID from the latest viewport snapshot.');
@@ -649,7 +686,6 @@ async function runRequest(current, work) {
       work.args = { deltaY, target, control, type: op };
       if (!needsApproval(current, work)) await execute(current, work);
       else {
-        const direction = deltaY > 0 ? 'down' : 'up';
         askApproval(current, work, {
           op,
           label: `Scroll ${direction} ${Math.abs(deltaY)} pixels${control ? ` near ${control.label}` : ''}`,
@@ -671,6 +707,7 @@ async function runRequest(current, work) {
       }
       const control = await work.page.request('prepare', { target, type: op });
       work.args = { target, text, control, type: op };
+      work.entry.label = control.label;
       if ((op === 'click' || op === 'pointer_click') && args.expect !== undefined) {
         const { pressed, textContains, timeoutMs } = args.expect ?? {};
         if ((pressed === undefined && textContains === undefined) ||
@@ -713,6 +750,20 @@ async function runRequest(current, work) {
   }
 }
 
+function scheduleExpiry(current) {
+  clearTimeout(current.expiry);
+  current.expiry = setTimeout(() => endSession(current, 'Sharing expired.'), current.expiresAt - Date.now());
+}
+
+function extendSharing(current) {
+  if (!current || Date.now() >= current.expiresAt) throw new Error('Sharing has already ended.');
+  current.expiresAt = Math.min(current.expiresAt + SHARE_TIME, Date.now() + MAX_SHARE_TIME);
+  scheduleExpiry(current);
+  for (const tab of [current, ...current.tabs.values()]) {
+    void tab.page?.request('extend', { expiresAt: current.expiresAt }).catch(() => {});
+  }
+}
+
 async function startSharing(tabId) {
   if (session) throw new Error('Stop the current session before sharing another tab.');
   notice = '';
@@ -733,7 +784,7 @@ async function startSharing(tabId) {
     expiresAt: Date.now() + SHARE_TIME,
   };
   session = current;
-  current.expiry = setTimeout(() => endSession(current, 'Sharing expired.'), SHARE_TIME);
+  scheduleExpiry(current);
   updateBadge();
 
   try {
@@ -748,7 +799,7 @@ async function startSharing(tabId) {
     current.host = browser.runtime.connectNative(HOST);
     current.startup = setTimeout(() => endSession(current, 'The local companion did not start. Check its setup.'), 5_000);
     current.host.onDisconnect.addListener(() => {
-      const message = current.ready ? 'The local companion disconnected.' : 'The local companion is unavailable. Run the setup script.';
+      const message = current.ready ? 'The local companion disconnected.' : 'Zen could not start the local companion. Run “node bridge/setup.mjs install”, then try again.';
       endSession(current, message);
     });
     current.host.onMessage.addListener(message => {
@@ -795,6 +846,7 @@ async function decide(id, clientId, decision) {
     return;
   }
   if (decision !== 'approve' && (!['session', 'ask_on_click'].includes(decision) || work.op !== 'connect')) {
+    work.denied = true;
     finish(current, work, undefined, 'The user denied the request in Zen.');
     return;
   }
@@ -802,6 +854,8 @@ async function decide(id, clientId, decision) {
   clearTimeout(work.timeout);
   const { label } = work.approval;
   work.approval = undefined;
+  if (work.entry) work.entry.state = 'running';
+  closeApprovalWindow();
   updateBadge();
 
   try {
@@ -809,7 +863,7 @@ async function decide(id, clientId, decision) {
       await current.page.request('verify');
       if (!isWorking(current, work)) return;
       const permission = decision === 'approve' ? 'per_action' : decision;
-      current.client = { id: clientId, label, permission };
+      current.client = { id: clientId, label, permission, origins: new Set([current.origin]) };
       announceActivity(current, 'connect');
       finish(current, work, { status: 'connected', url: current.url, tabId: current.tabId, permission, expiresAt: current.expiresAt });
     } else {
@@ -820,18 +874,25 @@ async function decide(id, clientId, decision) {
   }
 }
 
-function getStatus() {
+async function getStatus() {
   if (session && Date.now() >= session.expiresAt) endSession(session, 'Sharing expired.');
-  if (!session) return { state: 'off', notice };
-  const { client, work, url, expiresAt, ready } = session;
-  const approval = work?.approval && { ...work.approval, id: work.id, clientId: work.clientId };
+  const current = session;
+  if (!current) return { state: 'off', notice };
+  const tabs = await describeTabs(current);
+  if (session !== current) return getStatus();
+  const { client, work, expiresAt, ready } = current;
+  const approval = work?.approval && { ...work.approval, id: work.id, clientId: work.clientId, deadline: work.deadline };
   return {
     state: client ? 'connected' : ready ? 'waiting' : 'starting',
-    url,
+    tabs: tabs.map(tab => ({
+      ...tab,
+      history: (tab.sharedByUser ? current : current.tabs.get(tab.tabId))?.history ?? [],
+    })),
     expiresAt,
+    canExtend: expiresAt - Date.now() < MAX_SHARE_TIME - SHARE_TIME,
     client: client?.label,
     permission: client?.permission,
-    lastRequestAt: session.lastRequestAt,
+    lastRequestAt: current.lastRequestAt,
     approval,
   };
 }
@@ -889,11 +950,19 @@ browser.tabs.onRemoved.addListener(tabId => {
   }
 });
 
+browser.action.onClicked.addListener(() => browser.sidebarAction.toggle());
+browser.runtime.onConnect.addListener(port => {
+  if (port.name !== 'sidebar' || !isPanel(port.sender?.url)) return;
+  sidebars.add(port);
+  port.onDisconnect.addListener(() => sidebars.delete(port));
+});
+
 browser.runtime.onMessage.addListener((message, sender) => {
-  if (sender.url !== POPUP) return false;
+  if (!isPanel(sender.url)) return false;
   switch (message?.op) {
-    case 'status': return Promise.resolve(getStatus());
+    case 'status': return getStatus();
     case 'share': return startSharing(message.tabId);
+    case 'extend': return Promise.resolve().then(() => extendSharing(session));
     case 'release': return Promise.resolve().then(() => releaseClient(session));
     case 'stop': endSession(session, 'Sharing stopped.'); return Promise.resolve();
     case 'decide': return decide(message.id, message.clientId, message.decision);

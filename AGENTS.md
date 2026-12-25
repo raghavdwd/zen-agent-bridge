@@ -15,7 +15,7 @@ Zen Agent Bridge is a Linux-only Firefox/Zen Manifest V3 extension paired with a
 - `extension/background.js` — session state, origin enforcement, approval flow, request queue, tab lifecycle, click verification, and page-port orchestration.
 - `extension/network.js` — `webRequest` metadata capture; shares top-level globals (`session`, `stopCapture`) with `background.js`.
 - `extension/page.js` — injected content script (port `zen-agent-page`) for snapshots, element lookup/validation, actions, `click_state`, and the shadow-DOM activity cursor.
-- `extension/popup.html`, `extension/popup.css`, `extension/popup.js` — toolbar popup polling `status` every 650 ms and submitting `share`, `stop`, and `decide` messages.
+- `extension/sidebar.html`, `extension/sidebar.css`, `extension/sidebar.js` — sidebar polling `status` every 650 ms and submitting `share`, `extend`, `release`, `stop`, and `decide` messages. `sidebar.html?window` is the same page in the approval window, which `background.js` opens only while no sidebar port is connected.
 - `test/sharing.test.mjs` — `node:test` suite running `background.js` + `network.js` in a `vm` context plus a stdio MCP smoke test.
 - `test/BROWSER-TEST-REPORT.md` — historical manual browser test notes (not authoritative for current tool count or behavior).
 
@@ -42,7 +42,7 @@ MCP client
   <-- runtime port "zen-agent-page" --> extension/page.js
 ```
 
-- `popup.js` communicates with `background.js` via `browser.runtime.sendMessage`.
+- `sidebar.js` communicates with `background.js` via `browser.runtime.sendMessage`.
 - `bridge/mcp.mjs` takes an optional client label as `argv[2]` (trimmed, max 60 chars).
 - Only one MCP client may connect to a `native-host.mjs` instance at a time; a second receives `{ kind: "hello", accepted: false, holder }`, where `holder` has the first client's `label`, `connectedAt` (unset until approved) and `lastRequestAt`.
 - The extension sends the host `{ kind: "ended", reason }` before disconnecting, and `{ kind: "release", clientId, reason }` to drop one client while the tab stays shared. The host forwards the reason so `mcp.mjs` can report it on the next call.
@@ -51,7 +51,7 @@ MCP client
 
 Keep these constants coordinated when changing timing or verification behavior:
 
-- `SHARE_TIME`: 15 min session cap (`extension/background.js`).
+- `SHARE_TIME`: 15 min per session or `extend`; `MAX_SHARE_TIME`: 60 min remaining at most (`extension/background.js`). Pages keep their own `expiresAt`, so `extendSharing` sends them `extend`.
 - `APPROVAL_TIME`: 42 s user decision window (`extension/background.js`).
 - `QUEUE_LIMIT`: 16 pending requests; `QUEUE_TIMEOUT`: 25 s (`extension/background.js`).
 - `READ_LIMIT`: 8 concurrent reads (`READ_OPS`: `tab_list`, `snapshot`, `wait`, `network_read`).
@@ -74,17 +74,17 @@ Preserve these unless the user explicitly asks to change the security model:
 - Local IPC only: no TCP or HTTP listener. Runtime dir must be uid-owned with mode `0o700`; sockets match `^bridge-\d+-[a-f0-9]{8}\.sock$` with mode `0o600` and path length `<= 107` bytes.
 - `bridge/native-host.mjs` exits immediately unless `process.argv[3] === ADDON_ID`; idle sockets without a valid message close after 5 s.
 - `MAX_BYTES` is 256 KiB per frame in `bridge/settings.mjs`.
-- `extension/background.js` accepts `runtime.onMessage` only from `POPUP`.
+- `extension/background.js` accepts `runtime.onMessage` only from `PANEL` (query and hash ignored).
 - `incognito` stays `"not_allowed"`. Managed tabs are capped at 8 (`MAX_MANAGED_TABS`), HTTP/HTTPS only, no URL credentials, max 2,048 chars.
 - Approval scopes:
   - `session`: original tab may navigate/reload within its starting origin; leaving that origin ends sharing.
-  - `ask_on_click`: like `session`, but `click` and `pointer_click` need approval unless `describe()` sets `opensOnly` (a `summary`, or a link to another document without `role="button"`). Do not replace this with label matching.
+  - `ask_on_click`: like `session`, but `click` and `pointer_click` need approval unless `describe()` sets `opensOnly` (a `summary`, or a link to another document without `role="button"`). Do not replace this with label matching. `tab_create` needs approval for origins not yet in `client.origins`.
   - `per_action`: original tab is pinned to its exact starting URL; reloading or changing URL ends sharing. Reloading the original tab is rejected.
-  - `releaseClient` must clear the client's permission, queue, network capture and managed tabs, so the next client inherits nothing.
+  - `releaseClient` must clear the client's permission, queue, network capture, tab history and managed tabs, so the next client inherits nothing.
   - Agent-created tabs stay scoped to the origin requested at creation and remain open when sharing ends. `tab_close` rejects the original tab.
 - `extension/page.js` excludes `input[type="password"]`, `input[type="file"]`, disabled, `[inert]`, and `[aria-disabled="true"]` elements, omits live form values/editable text from snapshots (`typed_state` returns a field's content only after `zen_type` replaced it, and only when it differs from the typed text), and re-validates `describe(element)` against both snapshot and approval before acting.
 - `extension/network.js` captures `frameId === 0` only, requires matching tab origin (main-frame cross-origin stops capture and marks pending entries `incomplete`), strips query strings and fragments (`origin + pathname`, max 512 chars), omits headers and bodies, and caps memory at 150 entries.
-- Strip/sanitize bidi and control characters when displaying untrusted site/client text (`clean()` in `page.js`, `display()` in `popup.js`).
+- Strip/sanitize bidi and control characters when displaying untrusted site/client text (`clean()` in `page.js`, `display()` in `sidebar.js`).
 - Never claim synthetic events are trusted (`pointer_click` returns `trusted: false`). Do not add arbitrary JS evaluation tools.
 
 ## Code Quirks & Conventions
@@ -104,5 +104,5 @@ Preserve these unless the user explicitly asks to change the security model:
 1. Register/update the Zod schema and description in `bridge/mcp.mjs` (set `readOnlyHint` accurately).
 2. Update routing, validation, `READ_OPS`, `usesControls`, and approval payload in `extension/background.js`.
 3. Update `extension/page.js` (`handle`, `activityLabels`) if the tool touches the page.
-4. Update `requestTitles` (and rendering if new fields appear) in `extension/popup.js` if review mode can prompt for it.
+4. Update `activityLabels` in `extension/sidebar.js`, and `requestTitles` (and rendering if new fields appear) if review mode can prompt for it. Tab history (`recordActivity`) must never hold typed text.
 5. Add tests in `test/sharing.test.mjs` and update the tool table/docs in `README.md`.

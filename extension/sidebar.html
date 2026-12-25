@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Zen Agent Bridge</title>
+    <link rel="stylesheet" href="sidebar.css">
+    <script src="sidebar.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <section id="approval" aria-labelledby="request" hidden>
+        <h2 id="request"></h2>
+        <p id="target"></p>
+        <p id="request-site" class="site" hidden></p>
+        <p id="destination" class="site" hidden></p>
+        <pre id="input" hidden></pre>
+        <fieldset id="access" hidden>
+          <legend>When should it ask you?</legend>
+          <label>
+            <input type="radio" name="access" value="approve">
+            <span><b>Every time</b> It can read this page. You approve everything else.</span>
+          </label>
+          <label>
+            <input type="radio" name="access" value="ask_on_click">
+            <span><b>Before clicking buttons</b> It can type, scroll and follow links. You approve button clicks and new sites.</span>
+          </label>
+          <label>
+            <input type="radio" name="access" value="session">
+            <span><b>Never</b> It can post, send, delete and open any site without asking.</span>
+          </label>
+        </fieldset>
+        <div class="choices">
+          <button id="deny" type="button" class="quiet">Deny</button>
+          <button id="allow" type="button">Allow</button>
+        </div>
+        <p id="countdown"></p>
+      </section>
+
+      <div id="state" data-mode="off">
+        <h1 id="headline" role="status"></h1>
+        <p id="detail"></p>
+      </div>
+      <p id="error" role="alert" hidden></p>
+
+      <section id="start" hidden>
+        <p id="page-title"></p>
+        <p id="page-site" class="site"></p>
+        <button id="share" type="button">Give access</button>
+        <p class="note">The agent can use this tab and open up to 8 more. It acts as you on every site you’re logged in to. Access ends after 15 minutes unless you add time.</p>
+      </section>
+
+      <section id="session" hidden>
+        <div class="time">
+          <span id="time-left"></span>
+          <button id="extend" type="button" class="link">Add 15 min</button>
+        </div>
+        <h2>Tabs it can use</h2>
+        <ul id="tabs"></ul>
+        <div class="choices">
+          <button id="release" type="button" class="quiet">Disconnect</button>
+          <button id="stop" type="button" class="quiet">Stop sharing</button>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

@@ -10,7 +10,7 @@ import { readFrames, writeFrame } from '../bridge/protocol.mjs';
 
 const background = (await Promise.all(['background.js', 'network.js'].map(file =>
   readFile(new URL(`../extension/${file}`, import.meta.url), 'utf8')))).join('\n');
-const popup = 'moz-extension://test/popup.html';
+const panel = 'moz-extension://test/sidebar.html';
 
 function event() {
   const listeners = [];
@@ -49,11 +49,21 @@ async function share(t) {
     [2, { id: 2, windowId: 10, url: 'https://unrelated.test/', status: 'complete' }],
   ]);
   const browser = {
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    action: { onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     permissions: { contains: async () => true },
-    runtime: { getURL: () => popup, connectNative: () => host, onMessage: event() },
+    runtime: { getURL: () => panel, connectNative: () => host, onMessage: event(), onConnect: event() },
+    sidebarAction: { toggle: async () => {} },
     scripting: { executeScript: async () => {} },
-    windows: { update: async () => {} },
+    windows: {
+      opened: [],
+      removed: [],
+      update: async () => {},
+      create: async options => {
+        browser.windows.opened.push(options);
+        return { id: 100 + browser.windows.opened.length };
+      },
+      remove: async id => { browser.windows.removed.push(id); },
+    },
     tabs: {
       onUpdated: event(),
       onRemoved: event(),
@@ -105,16 +115,16 @@ async function share(t) {
     },
   };
   runInNewContext(background, { browser, crypto, URL, setTimeout, clearTimeout });
-  const popupMessage = (op, args = {}) => browser.runtime.onMessage.emit({ op, ...args }, { url: popup })[0];
-  t.after(() => popupMessage('stop'));
-  await popupMessage('share', { tabId: 1 });
+  const panelMessage = (op, args = {}) => browser.runtime.onMessage.emit({ op, ...args }, { url: panel })[0];
+  t.after(() => panelMessage('stop'));
+  await panelMessage('share', { tabId: 1 });
   host.onMessage.emit({ kind: 'ready' });
   let requestCount = 0;
   async function request(op, args = {}, clientId = 'approved-client') {
     const id = String(++requestCount);
     host.onMessage.emit({ kind: 'request', id, clientId, op, args });
     await new Promise(resolve => setImmediate(resolve));
-    if ((await popupMessage('status')).approval?.id === id) return;
+    if ((await panelMessage('status')).approval?.id === id) return;
     if (response(id)) return response(id);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -132,16 +142,16 @@ async function share(t) {
     return responses.find(message => message.id === id);
   }
   async function decide(decision) {
-    const { approval } = await popupMessage('status');
+    const { approval } = await panelMessage('status');
     assert.ok(approval);
-    await popupMessage('decide', { id: approval.id, clientId: approval.clientId, decision });
+    await panelMessage('decide', { id: approval.id, clientId: approval.clientId, decision });
     return response(approval.id);
   }
-  return { browser, host, request, decide, popupMessage, tabs, pagePorts, pageEvents };
+  return { browser, host, request, decide, panelMessage, tabs, pagePorts, pageEvents };
 }
 
 test('all-tool approval is scoped to one session and its tabs', async t => {
-  const { request, decide, popupMessage, tabs, browser } = await share(t);
+  const { request, decide, panelMessage, tabs, browser } = await share(t);
   assert.match((await request('snapshot')).error, /Approve/);
   assert.equal(await request('connect'), undefined);
   assert.equal((await decide('session')).result.permission, 'session');
@@ -164,18 +174,18 @@ test('all-tool approval is scoped to one session and its tabs', async t => {
   tabs.get(tabId).status = 'complete';
   browser.tabs.onUpdated.emit(tabId, { status: 'complete' }, tabs.get(tabId));
   assert.equal((await snapshot).result.tabId, tabId);
-  assert.equal((await popupMessage('status')).approval, undefined);
+  assert.equal((await panelMessage('status')).approval, undefined);
   assert.match((await request('tab_close', { tabId: 1 })).error, /agent-created/);
   tabs.get(tabId).url = 'https://other.test/';
   assert.match((await request('snapshot', { tabId })).error, /outside/);
   tabs.get(1).url = 'https://other.test/';
   browser.tabs.onUpdated.emit(1, { url: tabs.get(1).url });
-  assert.equal((await popupMessage('status')).state, 'off');
+  assert.equal((await panelMessage('status')).state, 'off');
   assert.ok(tabs.has(tabId));
 });
 
 test('same-origin navigation restores the cursor and preserves approval and capture', async t => {
-  const { request, decide, browser, popupMessage, tabs, pagePorts, pageEvents } = await share(t);
+  const { request, decide, browser, panelMessage, tabs, pagePorts, pageEvents } = await share(t);
   await request('connect');
   await decide('session');
   assert.equal(pageEvents.at(-1).activity, 'connect');
@@ -196,23 +206,23 @@ test('same-origin navigation restores the cursor and preserves approval and capt
   assert.notEqual(pagePorts.get(1), oldPage);
   assert.equal(pageEvents.at(-1).activity, 'network_start');
   browser.webRequest.onCompleted.emit({ ...navigation, statusCode: 200, timeStamp: 127 });
-  assert.equal((await popupMessage('status')).permission, 'session');
+  assert.equal((await panelMessage('status')).permission, 'session');
   assert.equal((await request('snapshot')).result.tabId, 1);
   assert.notEqual(pagePorts.get(1), oldPage);
   const capture = (await request('network_read')).result;
   assert.equal(capture.capturing, true);
   assert.equal(capture.requests[0].status, 200);
   assert.equal((await request('tab_reload', { tabId: 1 })).result.status, 'reloading');
-  assert.equal((await popupMessage('status')).state, 'connected');
+  assert.equal((await panelMessage('status')).state, 'connected');
 });
 
 test('scroll is bounded and only moves the page after approval', async t => {
-  const { request, decide, popupMessage, pageEvents } = await share(t);
+  const { request, decide, panelMessage, pageEvents } = await share(t);
   await request('connect');
   await decide('approve');
   assert.match((await request('scroll', { deltaY: 2_001 })).error, /2,000/);
   await request('scroll', { deltaY: 480 });
-  assert.equal((await popupMessage('status')).approval.label, 'Scroll down 480 pixels');
+  assert.equal((await panelMessage('status')).approval.label, 'Scroll down 480 pixels');
   assert.equal(pageEvents.at(-1).activity, 'scroll');
   assert.equal(pageEvents.some(event => event.type === 'scroll'), false);
   assert.deepEqual((await decide('approve')).result, {
@@ -237,11 +247,11 @@ test('scroll after reload waits for the new document and can run before the tab 
 });
 
 test('selecting existing text follows the normal approval flow', async t => {
-  const { request, decide, popupMessage, pageEvents } = await share(t);
+  const { request, decide, panelMessage, pageEvents } = await share(t);
   await request('connect');
   await decide('approve');
   await request('select_text', { target: 'editor', text: 'Headline' });
-  assert.equal((await popupMessage('status')).approval.text, 'Headline');
+  assert.equal((await panelMessage('status')).approval.text, 'Headline');
   assert.equal(pageEvents.some(event => event.op === 'execute' && event.type === 'select_text'), false);
   assert.equal((await decide('approve')).result.status, 'selected');
   assert.equal(pageEvents.findLast(event => event.op === 'execute').args.text, 'Headline');
@@ -395,11 +405,11 @@ test('wait checks expected text and network capture waits for the new tab URL', 
 });
 
 test('review mode denies unauthorized actions and keeps network captures tab-scoped', async t => {
-  const { request, decide, browser, popupMessage } = await share(t);
+  const { request, decide, browser, panelMessage } = await share(t);
   await request('connect');
   assert.equal((await decide('approve')).result.permission, 'per_action');
   assert.equal(await request('pointer_click', { target: 'control' }), undefined);
-  assert.equal((await popupMessage('status')).approval.op, 'pointer_click');
+  assert.equal((await panelMessage('status')).approval.op, 'pointer_click');
   assert.match((await decide('deny')).error, /denied/);
   await request('tab_create', { url: 'https://app.test/work' });
   assert.match((await decide('deny')).error, /denied/);
@@ -434,23 +444,23 @@ test('review mode denies unauthorized actions and keeps network captures tab-sco
   assert.equal(stopped.retained, 3);
   assert.equal(stopped.requests.length, 1);
   assert.equal(stopped.requests[0].state, 'incomplete');
-  assert.equal((await popupMessage('status')).approval, undefined);
+  assert.equal((await panelMessage('status')).approval, undefined);
   assert.equal(await request('tab_close', { tabId }), undefined);
   assert.equal((await decide('approve')).result.status, 'closed');
   assert.deepEqual(Array.from((await request('tab_list')).result, tab => tab.tabId), [1]);
   browser.tabs.onUpdated.emit(1, { status: 'loading' });
-  assert.equal((await popupMessage('status')).state, 'off');
+  assert.equal((await panelMessage('status')).state, 'off');
 });
 
 test('asking before button clicks lets typing and links through', async t => {
-  const { request, decide, popupMessage, pagePorts, tabs, browser } = await share(t);
+  const { request, decide, panelMessage, pagePorts, tabs, browser } = await share(t);
   await request('connect');
   assert.equal((await decide('ask_on_click')).result.permission, 'ask_on_click');
   assert.equal((await request('type', { target: 'title', text: 'Hello' })).error, undefined);
-  assert.equal((await popupMessage('status')).approval, undefined);
+  assert.equal((await panelMessage('status')).approval, undefined);
   for (const op of ['click', 'pointer_click']) {
     assert.equal(await request(op, { target: 'post' }), undefined);
-    assert.equal((await popupMessage('status')).approval.op, op);
+    assert.equal((await panelMessage('status')).approval.op, op);
     assert.match((await decide('deny')).error, /denied/);
   }
   const page = pagePorts.get(1);
@@ -458,18 +468,81 @@ test('asking before button clicks lets typing and links through', async t => {
   assert.equal((await request('click', { target: 'docs' })).result.status, 'clicked');
   tabs.get(1).url = 'https://app.test/docs';
   browser.tabs.onUpdated.emit(1, { url: tabs.get(1).url });
-  assert.equal((await popupMessage('status')).state, 'connected');
+  assert.equal((await panelMessage('status')).state, 'connected');
+});
+
+test('asking before clicks also covers sites the agent has not opened yet', async t => {
+  const { request, decide, panelMessage } = await share(t);
+  await request('connect');
+  await decide('ask_on_click');
+  assert.equal((await request('tab_create', { url: 'https://app.test/work' })).error, undefined);
+  assert.equal(await request('tab_create', { url: 'https://other.test/' }), undefined);
+  assert.equal((await panelMessage('status')).approval.label, 'https://other.test/');
+  assert.match((await decide('deny')).error, /denied/);
+  assert.equal(await request('tab_create', { url: 'https://other.test/' }), undefined);
+  assert.equal((await decide('approve')).error, undefined);
+  assert.equal((await request('tab_create', { url: 'https://other.test/again' })).error, undefined);
+});
+
+test('status lists what the agent did in each tab', async t => {
+  const { request, decide, panelMessage } = await share(t);
+  await request('connect');
+  await decide('ask_on_click');
+  const history = async tabId => (await panelMessage('status')).tabs.find(tab => tab.tabId === tabId).history
+    .map(({ op, label, state }) => [op, label, state].join(' '));
+  const { tabId } = (await request('tab_create', { url: 'https://app.test/work' })).result;
+  await request('type', { tabId, target: 'title', text: 'private text' });
+  await request('click', { target: 'post' });
+  assert.deepEqual(Array.from(await history(1)), ['click Save asking']);
+  await decide('deny');
+  assert.deepEqual(Array.from(await history(1)), ['click Save denied']);
+  assert.deepEqual(Array.from(await history(tabId)), ['type Save done', 'tab_create  done']);
+  assert.equal(JSON.stringify(await panelMessage('status')).includes('private text'), false);
+  assert.equal('history' in (await request('tab_list')).result[0], false);
+  for (let count = 0; count < 12; count += 1) await request('scroll', { deltaY: 10 });
+  assert.equal((await history(1)).length, 8);
+  await panelMessage('release');
+  assert.equal((await history(1)).length, 0);
+});
+
+test('an approval window opens only while no sidebar is open', async t => {
+  const { request, decide, browser } = await share(t);
+  await request('connect');
+  assert.equal(browser.windows.opened.length, 1);
+  await decide('approve');
+  assert.deepEqual(browser.windows.removed, [101]);
+  const port = { ...makePort(), name: 'sidebar', sender: { url: panel } };
+  browser.runtime.onConnect.emit(port);
+  await request('scroll', { deltaY: 10 });
+  await decide('approve');
+  assert.equal(browser.windows.opened.length, 1);
+  port.onDisconnect.emit();
+  await request('scroll', { deltaY: 10 });
+  assert.equal(browser.windows.opened.length, 2);
+});
+
+test('adding time reaches shared pages and stops at an hour', async t => {
+  const { panelMessage, pageEvents } = await share(t);
+  const before = (await panelMessage('status')).expiresAt;
+  await panelMessage('extend');
+  const { expiresAt } = await panelMessage('status');
+  assert.equal(expiresAt, before + 15 * 60_000);
+  assert.equal(pageEvents.findLast(event => event.op === 'extend').args.expiresAt, expiresAt);
+  for (let count = 0; count < 5; count += 1) await panelMessage('extend');
+  const extended = await panelMessage('status');
+  assert.ok(extended.expiresAt <= Date.now() + 60 * 60_000);
+  assert.equal(extended.canExtend, false);
 });
 
 test('disconnecting a client keeps the tab shared for another one', async t => {
-  const { request, decide, popupMessage, host } = await share(t);
+  const { request, decide, panelMessage, host } = await share(t);
   await request('connect');
   await decide('session');
   const { tabId } = (await request('tab_create', { url: 'https://app.test/work' })).result;
-  await popupMessage('release');
-  assert.equal((await popupMessage('status')).state, 'waiting');
+  await panelMessage('release');
+  assert.equal((await panelMessage('status')).state, 'waiting');
   host.onMessage.emit({ kind: 'closed', clientId: 'approved-client' });
-  assert.equal((await popupMessage('status')).state, 'waiting');
+  assert.equal((await panelMessage('status')).state, 'waiting');
   assert.match((await request('snapshot')).error, /Approve/);
   assert.equal(await request('connect', { label: 'Second' }, 'second-client'), undefined);
   assert.equal((await decide('session')).result.status, 'connected');

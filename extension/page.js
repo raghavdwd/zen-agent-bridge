@@ -569,6 +569,10 @@
       if (location.href !== url || Date.now() >= expiresAt) throw new Error('This page is no longer shared.');
 
       if (op === 'verify') return true;
+      if (op === 'extend') {
+        expiresAt = args.expiresAt;
+        return true;
+      }
       if (op === 'scroll_ready') return Boolean(document.body && document.readyState !== 'loading');
       if (op === 'ready') {
         return document.readyState === 'complete' &&
