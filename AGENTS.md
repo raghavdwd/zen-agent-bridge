@@ -44,7 +44,8 @@ MCP client
 
 - `popup.js` communicates with `background.js` via `browser.runtime.sendMessage`.
 - `bridge/mcp.mjs` takes an optional client label as `argv[2]` (trimmed, max 60 chars).
-- Only one MCP client may connect to a `native-host.mjs` instance at a time; a second receives `{ kind: "hello", accepted: false, holder }`, where `holder` has the first client's `label` and `connectedAt` (unset until approved).
+- Only one MCP client may connect to a `native-host.mjs` instance at a time; a second receives `{ kind: "hello", accepted: false, holder }`, where `holder` has the first client's `label`, `connectedAt` (unset until approved) and `lastRequestAt`.
+- The extension sends the host `{ kind: "ended", reason }` before disconnecting, and `{ kind: "release", clientId, reason }` to drop one client while the tab stays shared. The host forwards the reason so `mcp.mjs` can report it on the next call.
 
 ## Queueing, Concurrency & Timeouts
 
@@ -77,9 +78,11 @@ Preserve these unless the user explicitly asks to change the security model:
 - `incognito` stays `"not_allowed"`. Managed tabs are capped at 8 (`MAX_MANAGED_TABS`), HTTP/HTTPS only, no URL credentials, max 2,048 chars.
 - Approval scopes:
   - `session`: original tab may navigate/reload within its starting origin; leaving that origin ends sharing.
-  - `per_action`: original tab is pinned to its exact starting URL; reloading or changing URL ends sharing. Reloading the original tab is rejected without session approval.
+  - `ask_on_click`: like `session`, but `click` and `pointer_click` need approval unless `describe()` sets `opensOnly` (a `summary`, or a link to another document without `role="button"`). Do not replace this with label matching.
+  - `per_action`: original tab is pinned to its exact starting URL; reloading or changing URL ends sharing. Reloading the original tab is rejected.
+  - `releaseClient` must clear the client's permission, queue, network capture and managed tabs, so the next client inherits nothing.
   - Agent-created tabs stay scoped to the origin requested at creation and remain open when sharing ends. `tab_close` rejects the original tab.
-- `extension/page.js` excludes `input[type="password"]`, `input[type="file"]`, disabled, `[inert]`, and `[aria-disabled="true"]` elements, omits live form values/editable text from snapshots, and re-validates `describe(element)` against both snapshot and approval before acting.
+- `extension/page.js` excludes `input[type="password"]`, `input[type="file"]`, disabled, `[inert]`, and `[aria-disabled="true"]` elements, omits live form values/editable text from snapshots (`typed_state` returns a field's content only after `zen_type` replaced it, and only when it differs from the typed text), and re-validates `describe(element)` against both snapshot and approval before acting.
 - `extension/network.js` captures `frameId === 0` only, requires matching tab origin (main-frame cross-origin stops capture and marks pending entries `incomplete`), strips query strings and fragments (`origin + pathname`, max 512 chars), omits headers and bodies, and caps memory at 150 entries.
 - Strip/sanitize bidi and control characters when displaying untrusted site/client text (`clean()` in `page.js`, `display()` in `popup.js`).
 - Never claim synthetic events are trusted (`pointer_click` returns `trusted: false`). Do not add arbitrary JS evaluation tools.

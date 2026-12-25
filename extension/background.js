@@ -27,12 +27,7 @@ function respond(current, request, result, error) {
   }
 }
 
-function endSession(current, message) {
-  if (!current || session !== current) return;
-  session = undefined;
-  notice = message;
-  clearTimeout(current.expiry);
-  clearTimeout(current.startup);
+function settleRequests(current, message) {
   clearTimeout(current.work?.timeout);
   if (current.work) {
     const work = current.work;
@@ -59,11 +54,58 @@ function endSession(current, message) {
     clearTimeout(work.timeout);
     respond(current, work, undefined, message);
   }
+  current.work = undefined;
+}
+
+function endSession(current, message) {
+  if (!current || session !== current) return;
+  session = undefined;
+  notice = message;
+  clearTimeout(current.expiry);
+  clearTimeout(current.startup);
+  settleRequests(current, message);
   current.page?.disconnect();
   for (const tab of current.tabs.values()) tab.page?.disconnect();
   current.tabs.clear();
+  try {
+    current.host?.postMessage({ kind: 'ended', reason: message });
+  } catch {
+    // The companion may already be gone.
+  }
   current.host?.disconnect();
   updateBadge();
+}
+
+function releaseClient(current) {
+  if (!current?.client) throw new Error('No client is connected.');
+  const reason = 'The user disconnected this client in Zen.';
+  const clientId = current.client.id;
+  settleRequests(current, reason);
+  current.host.postMessage({ kind: 'release', clientId, reason });
+  current.client = undefined;
+  current.activity = undefined;
+  current.network = undefined;
+  current.lastRequestAt = undefined;
+  // the next client must not inherit tabs opened by this one
+  for (const tab of current.tabs.values()) tab.page?.disconnect();
+  current.tabs.clear();
+  if (!current.page) {
+    endSession(current, 'Sharing stopped because the page was changing. Share the tab again.');
+    return;
+  }
+  void current.page.request('idle').catch(() => {});
+  updateBadge();
+}
+
+function canNavigate(current) {
+  return Boolean(current.client && current.client.permission !== 'per_action');
+}
+
+function needsApproval(current, work) {
+  const { permission } = current.client;
+  if (permission === 'session') return false;
+  if (permission === 'per_action') return true;
+  return ['click', 'pointer_click'].includes(work.op) && !work.args.control.opensOnly;
 }
 
 function finish(current, work, result, error) {
@@ -182,7 +224,7 @@ function trackPage(current, tab, page, url) {
   page.port.onDisconnect.addListener(() => {
     if (tab.page !== page) return;
     tab.page = undefined;
-    if (tab === current && current.client?.permission !== 'session') {
+    if (tab === current && !canNavigate(current)) {
       if (current.work?.clickPending) {
         setTimeout(() => endSession(current, 'The shared page closed or navigated.'), 650);
       } else {
@@ -283,7 +325,7 @@ async function restoreActivity(current, tab) {
 }
 
 async function pageFor(current, work, tab, info, allowLoading = false) {
-  if (tab === current && current.client.permission !== 'session') {
+  if (tab === current && !canNavigate(current)) {
     if (!current.page) throw new PageTransportError('The shared page closed or navigated.');
     return current.page;
   }
@@ -329,12 +371,13 @@ async function readReadyPage(current, work, args) {
   work.timeout = setTimeout(() => finish(current, work, undefined, timeoutError), timeout);
   const urlContains = work.op === 'wait' && typeof args.urlContains === 'string' ? args.urlContains.slice(0, 512) : undefined;
   const textContains = work.op === 'wait' && typeof args.textContains === 'string' ? args.textContains.slice(0, 512) : undefined;
+  const controlContains = work.op === 'wait' && typeof args.controlContains === 'string' ? args.controlContains.slice(0, 100) : undefined;
   while (isWorking(current, work)) {
     const info = await waitForTab(current, work, deadline, { urlContains });
     const navigation = work.tab.navigation;
     try {
       const page = await pageFor(current, work, work.tab, info);
-      const ready = await page.request('ready', { textContains, viewport: args.scope !== 'page' });
+      const ready = await page.request('ready', { textContains, controlContains, viewport: args.scope !== 'page' });
       if (ready && isWorking(current, work) && navigation === work.tab.navigation) {
         if (work.op === 'wait') return { tabId: work.tab.tabId, url: info.url, status: 'ready' };
         const result = await page.request('snapshot', {
@@ -428,6 +471,12 @@ async function execute(current, work) {
       if (isWorking(current, work)) {
         result = op === 'click' || op === 'pointer_click'
           ? await executeClick(current, work) : await page.request('execute', args);
+        if (op === 'type') {
+          // rich text editors can rewrite their content just after input
+          await pause(200);
+          const typed = await page.request('typed_state', { target: args.target }).catch(() => null);
+          result = { ...result, matchesText: null, ...typed };
+        }
       }
       break;
     case 'scroll': {
@@ -495,7 +544,7 @@ async function describeTabs(current) {
     const info = await browser.tabs.get(tab.tabId).catch(() => null);
     if (!info) return null;
     const url = info.url && /^https?:\/\//i.test(info.url) ? new URL(info.url) : null;
-    const pinnedPage = tab === current && current.client.permission !== 'session';
+    const pinnedPage = tab === current && !canNavigate(current);
     const accessible = Boolean(url && (pinnedPage ? info.url === current.url : url.origin === tab.origin));
     return {
       tabId: tab.tabId,
@@ -525,6 +574,7 @@ function handleRequest(current, request) {
     return;
   }
 
+  current.lastRequestAt = Date.now();
   const { op } = request;
   const args = request.args || {};
   const readOnly = READ_OPS.has(op);
@@ -570,7 +620,7 @@ async function runRequest(current, work) {
         throw new Error('The tab arguments are invalid.');
       }
       work.args = { url: webUrl(args.url).href, active: args.active ?? false };
-      if (current.client.permission === 'session') await execute(current, work);
+      if (!needsApproval(current, work)) await execute(current, work);
       else askApproval(current, work, { op, label: work.args.url });
       return;
     }
@@ -597,7 +647,7 @@ async function runRequest(current, work) {
         control = await work.page.request('prepare', { target, type: op });
       }
       work.args = { deltaY, target, control, type: op };
-      if (current.client.permission === 'session') await execute(current, work);
+      if (!needsApproval(current, work)) await execute(current, work);
       else {
         const direction = deltaY > 0 ? 'down' : 'up';
         askApproval(current, work, {
@@ -631,7 +681,7 @@ async function runRequest(current, work) {
         work.expect = { pressed, textContains, timeoutMs: Number.isInteger(timeoutMs)
           ? Math.max(250, Math.min(20_000, timeoutMs)) : 6_000 };
       }
-      if (current.client.permission === 'session') await execute(current, work);
+      if (!needsApproval(current, work)) await execute(current, work);
       else askApproval(current, work, { op, label: control.label, site: work.page.url ?? current.url, destination: control.destination, text });
       return;
     }
@@ -653,10 +703,10 @@ async function runRequest(current, work) {
       throw new Error('That browser operation is unavailable.');
     }
     if (tab === current && op === 'tab_close') throw new Error('Only agent-created tabs can be closed.');
-    if (tab === current && op === 'tab_reload' && current.client.permission !== 'session') {
-      throw new Error('Reloading the original tab requires session approval.');
+    if (tab === current && op === 'tab_reload' && !canNavigate(current)) {
+      throw new Error('Reloading the original tab is unavailable while the user reviews each action.');
     }
-    if (current.client.permission === 'session') await execute(current, work);
+    if (!needsApproval(current, work)) await execute(current, work);
     else askApproval(current, work, { op, label: tab === current ? current.url : `Tab ${tab.tabId} · ${tab.origin}` });
   } catch (error) {
     finish(current, work, undefined, error.message);
@@ -744,7 +794,7 @@ async function decide(id, clientId, decision) {
     finish(current, work, undefined, 'Approval in Zen expired.');
     return;
   }
-  if (decision !== 'approve' && (decision !== 'session' || work.op !== 'connect')) {
+  if (decision !== 'approve' && (!['session', 'ask_on_click'].includes(decision) || work.op !== 'connect')) {
     finish(current, work, undefined, 'The user denied the request in Zen.');
     return;
   }
@@ -758,7 +808,7 @@ async function decide(id, clientId, decision) {
     if (work.op === 'connect') {
       await current.page.request('verify');
       if (!isWorking(current, work)) return;
-      const permission = decision === 'session' ? 'session' : 'per_action';
+      const permission = decision === 'approve' ? 'per_action' : decision;
       current.client = { id: clientId, label, permission };
       announceActivity(current, 'connect');
       finish(current, work, { status: 'connected', url: current.url, tabId: current.tabId, permission, expiresAt: current.expiresAt });
@@ -781,6 +831,7 @@ function getStatus() {
     expiresAt,
     client: client?.label,
     permission: client?.permission,
+    lastRequestAt: session.lastRequestAt,
     approval,
   };
 }
@@ -802,7 +853,7 @@ browser.tabs.onUpdated.addListener((tabId, change, info) => {
   if (change.status || change.url) tab.changedAt = Date.now();
   const clickPage = current.work?.clickPending && current.work.tab === tab ? current.work.page : undefined;
   if (current.tabId === tabId) {
-    if (current.client?.permission === 'session' && change.status === 'complete' && info && !info.url) {
+    if (canNavigate(current) && change.status === 'complete' && info && !info.url) {
       endSession(current, 'Sharing stopped because the tab left the shared origin.');
       return;
     }
@@ -810,14 +861,14 @@ browser.tabs.onUpdated.addListener((tabId, change, info) => {
       if (change.status === 'complete' && !current.page) void restoreActivity(current, current);
       return;
     }
-    if (current.client?.permission !== 'session') {
+    if (!canNavigate(current)) {
       endSession(current, 'Sharing stopped because the page changed.');
       return;
     }
     if (change.url) {
       const url = new URL(change.url);
       if (!['http:', 'https:'].includes(url.protocol) || url.origin !== current.origin) {
-        endSession(current, 'Sharing stopped because the tab left the shared origin.');
+        endSession(current, `Sharing stopped because the tab left ${current.origin}.`);
         return;
       }
       current.url = change.url;
@@ -830,7 +881,7 @@ browser.tabs.onUpdated.addListener((tabId, change, info) => {
   }
 });
 browser.tabs.onRemoved.addListener(tabId => {
-  if (session?.tabId === tabId) endSession(session, 'The shared tab closed.');
+  if (session?.tabId === tabId) endSession(session, 'Sharing stopped because the shared tab was closed.');
   const tab = session?.tabs.get(tabId);
   if (tab) {
     tab.page?.disconnect();
@@ -843,6 +894,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
   switch (message?.op) {
     case 'status': return Promise.resolve(getStatus());
     case 'share': return startSharing(message.tabId);
+    case 'release': return Promise.resolve().then(() => releaseClient(session));
     case 'stop': endSession(session, 'Sharing stopped.'); return Promise.resolve();
     case 'decide': return decide(message.id, message.clientId, message.decision);
     default: return false;

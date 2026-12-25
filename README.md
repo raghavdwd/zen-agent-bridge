@@ -1,6 +1,6 @@
 # Zen Agent Bridge
 
-Share an open Zen tab with an MCP client running on the same Linux account. The client can inspect pages, interact with controls, open tabs, and debug HTTP requests. In Zen you can review actions individually or approve all tools once for the current sharing session.
+Share an open Zen tab with an MCP client running on the same Linux account. The client can inspect pages, interact with controls, open tabs, and debug HTTP requests. In Zen you can review every action, be asked only before button clicks, or approve everything for the current sharing session.
 
 ## Set up
 
@@ -21,8 +21,12 @@ In Zen, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Ad
 
 1. Open the tab you want to share. In the extension, select **Share this tab**.
 2. Ask your agent to run `zen_connect`. Open the extension when its badge shows `!` and check the client name.
-3. Select **Approve for session** to let that client use all tools until sharing ends. Select **Review each action** to let it read the page and approve actions individually as they come up.
-4. Select **Stop sharing** at any point. Sharing also ends when the original tab closes, when the approved client disconnects, or when the 15-minute timer expires. With **Approve for session**, the original tab can navigate and reload within the same origin. Leaving that origin ends sharing. With **Review each action**, changing the original tab’s URL or reloading it ends sharing. Tabs opened by the agent stay open when sharing ends.
+3. Choose how much the client can do until sharing ends:
+   - **Review each action**: it can read the page, and you approve each action as it comes up.
+   - **Ask before button clicks**: it can also type, scroll, open tabs, follow links and capture network requests. You approve every other click, such as **Post**, **Send** or **Delete**. A link is judged by its HTML, so a site can still attach an action to one.
+   - **Approve everything for session**: it can use all tools without asking.
+4. Select **Disconnect client** to free the tab for a different client while it stays shared. The next client needs its own approval and gets no access to tabs the first one opened. The popup shows how long the current client has been idle.
+5. Select **Stop sharing** at any point. Sharing also ends when the original tab closes, when the approved client disconnects, or when the 15-minute timer expires. Unless you review each action, the original tab can navigate and reload within the same origin. Leaving that origin ends sharing. With **Review each action**, changing the original tab’s URL or reloading it ends sharing. Tabs opened by the agent stay open when sharing ends.
 
 For a first try, ask your agent to use `zen_connect` to connect to the tab and `zen_snapshot` to tell you which controls are on the page.
 
@@ -30,16 +34,16 @@ For a first try, ask your agent to use `zen_connect` to connect to the tab and `
 | --- | --- |
 | `zen_connect` | Requests your approval to connect to the tab you selected. |
 | `zen_snapshot` | Waits briefly for the page to settle and reads its title, URL, viewport text, controls, or both. |
-| `zen_wait` | Waits for a shared tab to finish loading, optionally checking for a URL substring or expected visible text. |
+| `zen_wait` | Waits for a shared tab to finish loading, optionally checking for a URL substring, expected visible text, or an enabled control. |
 | `zen_click` | Clicks a control from the latest snapshot. |
 | `zen_pointer_click` | Hit-tests a control from the latest snapshot and sends synthetic pointer and mouse events at its visible coordinates. |
-| `zen_type` | Replaces the contents of a text input, textarea, or contenteditable editor with plain text. |
+| `zen_type` | Replaces the contents of a text input, textarea, or contenteditable editor with plain text, and reports whether the field then held that text. |
 | `zen_select_text` | Selects existing text in a control marked `selectText`. Omit `text` to select the whole editor. |
 | `zen_scroll` | Scrolls by a signed number of CSS pixels and reports actual movement, position, and boundaries. Pass a control's `target` to scroll its nearest scrollable container. |
 | `zen_tab_list` | Lists the original tab and tabs created during the current session. |
 | `zen_tab_create` | Opens an HTTP or HTTPS URL and returns the new tab ID. Tabs open in the background by default. |
 | `zen_tab_focus` | Brings a shared tab to the foreground. |
-| `zen_tab_reload` | Reloads a tab on its shared origin. Reloading the original tab requires session approval. |
+| `zen_tab_reload` | Reloads a tab on its shared origin. The original tab can't be reloaded while you review each action. |
 | `zen_tab_close` | Closes an agent-created tab. |
 | `zen_network_start` | Starts a fresh network capture for a tab. |
 | `zen_network_read` | Reads recent requests while capture is running or after it stops. |
@@ -56,7 +60,9 @@ Independent reads (tab listing, network reads, waits, text-only snapshots, and c
 
 To format existing editor text, call `zen_select_text` with the editor's control ID, then call `zen_click` on the formatting button, such as **Bold**. Both IDs can come from the same snapshot. If the toolbar appears only after selecting text, take a new snapshot while the selection is active.
 
-After opening or navigating a tab, a snapshot can wait up to eight seconds for the page to settle. If a site updates its content after load, use `zen_wait` with `urlContains` or `textContains` (or both). If navigation interrupts a click reply, the tool can return `status: "navigated"` with `clickConfirmed: false`. Inspect the resulting page before retrying the click.
+After opening or navigating a tab, a snapshot can wait up to eight seconds for the page to settle. If a site updates its content after load, use `zen_wait` with `urlContains`, `textContains` or `controlContains`, or a combination. `controlContains` matches the label of an enabled control, which helps with buttons that appear or unlock late. If navigation interrupts a click reply, the tool can return `status: "navigated"` with `clickConfirmed: false`. Inspect the resulting page before retrying the click.
+
+`zen_type` checks the field shortly after typing. `matchesText` is `true` when the field holds your text, ignoring whitespace differences. When it is `false`, `text` has what the field actually holds, up to 2,000 characters. It is `null` if the field was replaced or could not be checked.
 
 A click normally acknowledges event dispatch. For confirmation, pass `expect: { pressed: true }` to wait for an ARIA toggle state, or `expect: { textContains: "Comment posted" }` to wait for visible text in the resulting viewport (`zen_wait` searches page text instead). Both click tools report `acknowledgement` (`event_dispatched` or `navigation_observed`), `verification` (`not_requested`, `matched`, `timeout`, or `unavailable`), and `effectVerified`. Set `timeoutMs` up to 20,000 (default 6,000) for slower feedback.
 
@@ -64,11 +70,11 @@ Shared pages show a labeled agent cursor from connection until sharing ends. It 
 
 After `zen_scroll`, take a snapshot with `scope: "viewport"` to get controls in the new view. A viewport control ID can only be used while its control remains in view. A scroll result with `atBottom: true` marks the end of the currently loaded content. An infinite feed can still load more and increase `maxScrollY`.
 
-To debug page loading, start capture before navigating within the same origin or reloading. You can do this on the original tab with session approval, or use `zen_tab_create` and start capture on the returned tab ID. The capture reports top-frame HTTP request methods, paths, status codes, durations, and failures. It keeps up to 150 entries in memory. Query strings, fragments, request headers, and bodies are omitted. Paths may contain private information.
+To debug page loading, start capture before navigating within the same origin or reloading. You can do this on the original tab unless you review each action, or use `zen_tab_create` and start capture on the returned tab ID. The capture reports top-frame HTTP request methods, paths, status codes, durations, and failures. It keeps up to 150 entries in memory. Query strings, fragments, request headers, and bodies are omitted. Paths may contain private information.
 
 ## Access scope
 
-If another client already holds the shared tab, `zen_connect` names that client and says when it was approved. One client can access the original page and up to eight tabs it creates during the session. For each agent-created tab, page inspection and network capture are scoped to the origin requested when opening it. Private tabs, restricted browser pages, embedded frames, password controls, and file controls are outside the supported scope. The extension uses Zen’s HTTP and HTTPS website access permissions for injection into agent-created tabs and for network capture. The snapshot omits live form values and editable text. Visible content and the page URL can still contain private information. A cloud-backed agent may send tool results to its model provider.
+If another client already holds the shared tab, `zen_connect` names that client and says when it was approved and last used. When sharing ends, the next tool call says why. One client can access the original page and up to eight tabs it creates during the session. For each agent-created tab, page inspection and network capture are scoped to the origin requested when opening it. Private tabs, restricted browser pages, embedded frames, password controls, and file controls are outside the supported scope. The extension uses Zen’s HTTP and HTTPS website access permissions for injection into agent-created tabs and for network capture. The snapshot omits live form values and editable text. Visible content and the page URL can still contain private information. A cloud-backed agent may send tool results to its model provider.
 
 The bridge uses Firefox Native Messaging, a private Unix socket, and MCP over stdio. It opens no TCP or HTTP listener. It trusts your local OS account. Approve requests only from clients you started and recognize.
 

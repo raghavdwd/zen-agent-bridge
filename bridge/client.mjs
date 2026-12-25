@@ -5,10 +5,11 @@ import { readFrames, writeFrame } from './protocol.mjs';
 
 function busyMessage(holder) {
   const name = holder?.label || 'another client';
-  const advice = `To use it here, ask ${name} to run zen_disconnect, or select Stop sharing in Zen and share the tab again.`;
+  const advice = `To use it here, ask ${name} to run zen_disconnect, or select Disconnect client in the Zen Agent Bridge popup.`;
   if (holder && !holder.connectedAt) return `The shared Zen tab is reserved by ${name}, which has not been approved yet. ${advice}`;
-  const since = holder && new Date(holder.connectedAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-  return `The shared Zen tab is already connected to ${name}${since ? ` since ${since}` : ''}. ${advice}`;
+  const time = value => new Date(value).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const usage = holder ? ` since ${time(holder.connectedAt)} (last request at ${time(holder.lastRequestAt)})` : '';
+  return `The shared Zen tab is already connected to ${name}${usage}. ${advice}`;
 }
 
 function openSocket(path) {
@@ -16,6 +17,7 @@ function openSocket(path) {
   socket.on('error', () => socket.destroy());
 
   let hello;
+  let endReason;
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => socket.destroy(), 2_000);
     hello = ({ accepted, holder }) => {
@@ -33,6 +35,7 @@ function openSocket(path) {
   readFrames(socket, {
     onMessage(message) {
       if (message?.kind === 'hello') hello(message);
+      if (message?.kind === 'ended') endReason = String(message.reason || '').slice(0, 300);
       if (message?.kind === 'response') {
         const entry = pending.get(message.id);
         if (entry) entry.finish(message.error, message.result);
@@ -42,7 +45,7 @@ function openSocket(path) {
   });
 
   socket.on('close', () => {
-    for (const entry of pending.values()) entry.finish('Zen closed the sharing session.');
+    for (const entry of pending.values()) entry.finish(endReason || 'Zen closed the sharing session.');
   });
 
   function request(op, args, signal) {
@@ -80,7 +83,7 @@ function openSocket(path) {
     });
   }
 
-  return { ready, socket, request };
+  return { ready, socket, request, endReason: () => endReason };
 }
 
 export async function discoverBridge() {

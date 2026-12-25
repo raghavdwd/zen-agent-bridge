@@ -11,18 +11,21 @@ function update(state) {
   const sharing = state.state !== 'off';
   const minutes = Math.max(0, Math.ceil((state.expiresAt - Date.now()) / 60_000));
   const timeLeft = `${minutes} min left`;
-  const access = state.permission === 'session' ? 'All tools approved' : 'Review actions';
+  const access = { session: 'All tools approved', ask_on_click: 'Asks before button clicks', per_action: 'Reviews each action' }[state.permission];
+  const idleMinutes = Math.floor((Date.now() - state.lastRequestAt) / 60_000);
+  const idle = idleMinutes > 0 ? ` · idle ${idleMinutes} min` : '';
   const labels = {
     off: ['Tab sharing is off', state.notice || 'Share this tab when you’re ready to connect a local agent.'],
     starting: ['Starting local companion', 'Zen is opening the connection.'],
     waiting: ['Ready to connect', `Ask your agent to run zen_connect. ${timeLeft}.`],
-    connected: ['Sharing is active', `${display(state.client)} · ${access} · ${timeLeft}`],
+    connected: ['Sharing is active', `${display(state.client)} · ${access}${idle} · ${timeLeft}`],
   };
 
   [elements.headline.textContent, elements.detail.textContent] = labels[state.state];
   elements.state.dataset.mode = state.state;
   elements.share.hidden = sharing;
   elements.stop.hidden = !sharing;
+  elements.release.hidden = state.state !== 'connected';
   elements.site.hidden = !sharing;
   elements.site.textContent = display(state.url);
   approval = state.approval;
@@ -45,6 +48,7 @@ function update(state) {
   const connecting = approval.op === 'connect';
   elements.allow.textContent = connecting ? 'Review each action' : 'Approve';
   elements['allow-session'].hidden = !connecting;
+  elements['allow-ask'].hidden = !connecting;
   elements['session-scope'].hidden = !connecting;
   elements.request.textContent = requestTitles[approval.op];
   elements.target.textContent = display(approval.label);
@@ -80,7 +84,7 @@ async function run(action) {
   if (busy) return;
   busy = true;
   showError('');
-  const buttons = [elements.share, elements.stop, elements.allow, elements.deny, elements['allow-session']];
+  const buttons = [elements.share, elements.stop, elements.allow, elements.deny, elements['allow-session'], elements['allow-ask'], elements.release];
   buttons.forEach(button => { button.disabled = true; });
   try {
     await action();
@@ -107,6 +111,8 @@ elements.share.addEventListener('click', () => run(async () => {
 elements.stop.addEventListener('click', () => run(() => browser.runtime.sendMessage({ op: 'stop' })));
 elements.deny.addEventListener('click', () => decide('deny'));
 elements.allow.addEventListener('click', () => decide('approve'));
+elements['allow-ask'].addEventListener('click', () => decide('ask_on_click'));
+elements.release.addEventListener('click', () => run(() => browser.runtime.sendMessage({ op: 'release' })));
 elements['allow-session'].addEventListener('click', () => decide('session'));
 void refresh();
 setInterval(refresh, 650);

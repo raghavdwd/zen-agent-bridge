@@ -25,7 +25,7 @@ function sendToBrowser(message) {
 const server = createServer(socket => {
   socket.on('error', () => socket.destroy());
   if (peer || closing) {
-    const holder = peer && { label: peer.label, connectedAt: peer.connectedAt };
+    const holder = peer && { label: peer.label, connectedAt: peer.connectedAt, lastRequestAt: peer.lastRequestAt };
     socket.end(`${JSON.stringify({ kind: 'hello', accepted: false, holder })}\n`);
     return;
   }
@@ -37,6 +37,7 @@ const server = createServer(socket => {
 
   readFrames(socket, {
     onMessage(message) {
+      if (peer?.socket !== socket) return;
       if (!message || typeof message.id !== 'string' || message.id.length > 64) {
         socket.destroy();
         return;
@@ -46,6 +47,7 @@ const server = createServer(socket => {
         sendToBrowser({ kind: 'cancel', clientId, id: message.id });
       } else if (message.kind === 'request' && typeof message.op === 'string') {
         const { id, op, args } = message;
+        peer.lastRequestAt = Date.now();
         if (op === 'connect' && !peer.connectedAt) {
           peer.label = cleanLabel(args?.label);
           peer.connectId = id;
@@ -86,6 +88,13 @@ readFrames(process.stdin, {
   onMessage(message) {
     if (message?.kind === 'stop') {
       void stop();
+    } else if (peer && message?.kind === 'ended') {
+      writeFrame(peer.socket, { kind: 'ended', reason: message.reason });
+    } else if (peer && message?.kind === 'release' && message.clientId === peer.clientId) {
+      const { socket } = peer;
+      peer = undefined;
+      writeFrame(socket, { kind: 'ended', reason: message.reason });
+      socket.destroySoon();
     } else if (peer && message?.kind === 'response' && message.clientId === peer.clientId) {
       if (message.id === peer.connectId && !message.error) peer.connectedAt = Date.now();
       writeFrame(peer.socket, { kind: 'response', id: message.id, result: message.result, error: message.error });

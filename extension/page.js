@@ -114,6 +114,10 @@
       move(action, point) {
         show(currentAction ?? action, point);
       },
+      hide() {
+        host?.remove();
+        currentAction = undefined;
+      },
       close() {
         host?.remove();
       },
@@ -344,6 +348,11 @@
     return parts.join(' ');
   }
 
+  function opensLink(element) {
+    if (!(element instanceof HTMLAnchorElement) || element.getAttribute('role') === 'button') return false;
+    return element.href.split('#')[0] !== location.href.split('#')[0];
+  }
+
   function describe(element) {
     if (!(element instanceof HTMLElement) || !visible(element) || element.matches(':disabled') ||
         closestAcrossRoots(element, '[inert], [aria-disabled="true"]') || element.matches('input[type="password"], input[type="file"]')) {
@@ -382,6 +391,7 @@
       selectText: canSelect,
       state,
       destination,
+      opensOnly: element.localName === 'summary' || opensLink(element),
       kind: richText ? 'contenteditable' :
         isInput || element instanceof HTMLButtonElement ? `${element.localName}:${element.type}` : element.localName,
     };
@@ -428,6 +438,27 @@
     setter.call(element, text);
     element.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText' }));
     return { status: 'filled' };
+  }
+
+  function typedState({ element, text }) {
+    const value = element.isContentEditable ? element.innerText : element.value;
+    const normalize = string => string.replace(/[\u200B\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+    const matchesText = normalize(value) === normalize(text);
+    return { matchesText, length: value.length, ...(!matchesText && { text: value.slice(0, 2_000) }) };
+  }
+
+  function hasControl(label, viewport) {
+    const inViewport = viewport ? viewportFilter() : undefined;
+    let visited = 0;
+    let examined = 0;
+    for (const element of pageElements()) {
+      if (++visited > (viewport ? 80_000 : 20_000) || examined >= 2_500) return false;
+      if (!element.matches(controlsSelector) || (inViewport && !inViewport(element))) continue;
+      examined += 1;
+      const details = describe(element);
+      if ((details?.click || details?.type) && details.label.toLowerCase().includes(label)) return true;
+    }
+    return false;
   }
 
   function uniqueTextOffset(value, text) {
@@ -489,6 +520,7 @@
     let timer;
     let snapshot = new Map();
     let lastClick;
+    let lastTyped;
     const activity = createActivity();
 
     function close() {
@@ -542,7 +574,15 @@
         return document.readyState === 'complete' &&
           (!args.textContains || plainText(document.body, 14_000, args.viewport ? 80_000 : 8_000, true,
             args.viewport ? viewportFilter() : undefined)
-            .toLowerCase().includes(args.textContains.toLowerCase()));
+            .toLowerCase().includes(args.textContains.toLowerCase())) &&
+          (!args.controlContains || hasControl(clean(args.controlContains, 100).toLowerCase(), args.viewport));
+      }
+      if (op === 'typed_state') {
+        return lastTyped?.target === args.target && lastTyped.element.isConnected ? typedState(lastTyped) : null;
+      }
+      if (op === 'idle') {
+        activity.hide();
+        return true;
       }
       if (op === 'click_state') {
         if (!lastClick || lastClick.target !== args.target || !lastClick.element.isConnected ||
@@ -653,6 +693,7 @@
         snapshot.delete(args.target);
         if (args.type === 'type') {
           activity.move('type', center(element));
+          lastTyped = { target: args.target, element, text: args.text };
           return setText(element, args.text, details.kind);
         }
         if (args.type === 'pointer_click') {

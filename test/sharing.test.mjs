@@ -442,6 +442,57 @@ test('review mode denies unauthorized actions and keeps network captures tab-sco
   assert.equal((await popupMessage('status')).state, 'off');
 });
 
+test('asking before button clicks lets typing and links through', async t => {
+  const { request, decide, popupMessage, pagePorts, tabs, browser } = await share(t);
+  await request('connect');
+  assert.equal((await decide('ask_on_click')).result.permission, 'ask_on_click');
+  assert.equal((await request('type', { target: 'title', text: 'Hello' })).error, undefined);
+  assert.equal((await popupMessage('status')).approval, undefined);
+  for (const op of ['click', 'pointer_click']) {
+    assert.equal(await request(op, { target: 'post' }), undefined);
+    assert.equal((await popupMessage('status')).approval.op, op);
+    assert.match((await decide('deny')).error, /denied/);
+  }
+  const page = pagePorts.get(1);
+  page.handlers.prepare = message => page.onMessage.emit({ id: message.id, result: { label: 'Docs', opensOnly: true } });
+  assert.equal((await request('click', { target: 'docs' })).result.status, 'clicked');
+  tabs.get(1).url = 'https://app.test/docs';
+  browser.tabs.onUpdated.emit(1, { url: tabs.get(1).url });
+  assert.equal((await popupMessage('status')).state, 'connected');
+});
+
+test('disconnecting a client keeps the tab shared for another one', async t => {
+  const { request, decide, popupMessage, host } = await share(t);
+  await request('connect');
+  await decide('session');
+  const { tabId } = (await request('tab_create', { url: 'https://app.test/work' })).result;
+  await popupMessage('release');
+  assert.equal((await popupMessage('status')).state, 'waiting');
+  host.onMessage.emit({ kind: 'closed', clientId: 'approved-client' });
+  assert.equal((await popupMessage('status')).state, 'waiting');
+  assert.match((await request('snapshot')).error, /Approve/);
+  assert.equal(await request('connect', { label: 'Second' }, 'second-client'), undefined);
+  assert.equal((await decide('session')).result.status, 'connected');
+  assert.match((await request('snapshot', { tabId }, 'second-client')).error, /tab ID/);
+  assert.deepEqual(Array.from((await request('tab_list', {}, 'second-client')).result, tab => tab.tabId), [1]);
+});
+
+test('typing reports what the field held and waiting can look for a control', async t => {
+  const { request, decide, pagePorts, pageEvents } = await share(t);
+  await request('connect');
+  await decide('session');
+  const page = pagePorts.get(1);
+  page.handlers.typed_state = message =>
+    page.onMessage.emit({ id: message.id, result: { matchesText: false, length: 3, text: 'Hel' } });
+  const typed = (await request('type', { target: 'title', text: 'Hello' })).result;
+  assert.equal(typed.matchesText, false);
+  assert.equal(typed.text, 'Hel');
+  page.handlers.typed_state = message => page.onMessage.emit({ id: message.id, result: null });
+  assert.equal((await request('type', { target: 'title', text: 'Hello' })).result.matchesText, null);
+  await request('wait', { controlContains: 'Post' });
+  assert.equal(pageEvents.findLast(event => event.op === 'ready').args.controlContains, 'Post');
+});
+
 test('snapshot filters reach the page and invalid ones are rejected', async t => {
   const { request, decide, pageEvents } = await share(t);
   await request('connect');
@@ -490,7 +541,17 @@ test('a second client learns who holds the shared tab', async t => {
   await assert.rejects(discoverBridge(), /reserved by OpenCode, which has not been approved/);
   writeFrame(host.stdin, { kind: 'response', id, clientId, result: { status: 'connected' } }, true);
   await connecting;
-  await assert.rejects(discoverBridge(), /connected to OpenCode since \d{2}:\d{2}\. .*zen_disconnect/);
+  await assert.rejects(discoverBridge(), /connected to OpenCode since \d{2}:\d{2} \(last request at \d{2}:\d{2}\)\. .*zen_disconnect/);
+
+  const reading = first.request('snapshot', {});
+  writeFrame(host.stdin, { kind: 'release', clientId, reason: 'The user disconnected this client in Zen.' }, true);
+  await assert.rejects(reading, /user disconnected this client/);
+  assert.match(first.endReason(), /user disconnected/);
+  first = await discoverBridge();
+  const waiting = first.request('connect', { label: 'Codex' });
+  writeFrame(host.stdin, { kind: 'ended', reason: 'Sharing expired.' }, true);
+  host.stdin.end();
+  await assert.rejects(waiting, /Sharing expired/);
 });
 
 test('the stdio MCP server advertises the new tools and requires connection', async t => {

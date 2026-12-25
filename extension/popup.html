@@ -24,15 +24,17 @@
         <p id="request-site" class="site" hidden></p>
         <p id="destination" class="site" hidden></p>
         <pre id="input" hidden></pre>
-        <p id="session-scope" hidden>Session approval lets this client use every tool until sharing ends, including interacting with pages, opening tabs, and recording network activity.</p>
+        <p id="session-scope" hidden>Both approvals below last until sharing ends and cover typing, opening tabs and recording network activity. “Ask before button clicks” still lets the client follow links.</p>
         <div class="choices">
           <button id="deny" type="button" class="quiet">Deny</button>
           <button id="allow" type="button">Approve</button>
-          <button id="allow-session" type="button" hidden>Approve for session</button>
+          <button id="allow-ask" type="button" hidden>Ask before button clicks</button>
+          <button id="allow-session" type="button" hidden>Approve everything for session</button>
         </div>
       </section>
       <p id="error" role="alert" hidden></p>
       <button id="share" type="button">Share this tab</button>
+      <button id="release" type="button" class="quiet" hidden>Disconnect client</button>
       <button id="stop" type="button" class="quiet" hidden>Stop sharing</button>
     </main>
   </body>
